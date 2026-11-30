@@ -115,6 +115,12 @@ Good to know:
   applied). The computer's teams decide on their own. A career started before this release needs
   its players' draft rounds set once: `python tools/roster_import/draft_rounds.py --save
   build/userdata-hc27/content/00000001/CAREER-<name>/CAREER-<name>`.
+- Contracts and cap room are as Over The Cap has them at the end of November 2026, mid-season trades
+  included. Each team's real dead money is in the game's cap penalties (**Team > Salary Cap Status**),
+  and so in 2026 are its practice squad and injured reserve charges, less the cap it carried over
+  from 2025 (the game has one cap for every team), so that a new career starts every team with its
+  real 2026 cap space. A career gets them the first time it is saved, including a career started
+  before this release that is still in its first season with no cap penalties yet.
 - Extra points are kicked from the 15-yard line, a 33-yard kick, as in today's NFL. A two-point try
   is still from the 2: the ball moves to the 15 only when the play called is a kick.
 - Careers have a 17-game regular season over 18 weeks, with three preseason games, as the NFL has

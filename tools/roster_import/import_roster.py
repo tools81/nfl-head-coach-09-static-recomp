@@ -152,6 +152,41 @@ def load_contracts(path):
     return by_team, by_name
 
 
+class Contracts:
+    """The contracts CSV, for finding a player's deal: by name on his team, else by name alone when
+    only one player has it, else (a short or nickname first name: Cam Heyward, Drew Ogletree, C.J.
+    Okoye, Sauce Gardner) the one player of his last name on the team whose first name fits."""
+
+    def __init__(self, path, team_table):
+        self.by_team, self.by_name = load_contracts(path)
+        self.nickname = {}
+        for i in range(team_table.count):
+            name = team_table.get(i, "TDNA")
+            self.nickname[team_table.get(i, "TGID")] = TEAM_RENAMES.get(name, name).lower()
+        self.team_names = {}
+        for key, team in self.by_team:
+            self.team_names.setdefault(team, []).append(key)
+
+    def find(self, first, last, team_id):
+        key = name_key(f"{first} {last}")
+        team = self.nickname.get(team_id)
+        deal = self.by_team.get((key, team))
+        if deal is None and len(self.by_name.get(key, [])) == 1:
+            deal = self.by_name[key][0]
+        if deal is None and key:
+            namesakes = [k for k in self.team_names.get(team, ())
+                         if k.split()[-1] == key.split()[-1] and first_names_fit(key.split()[0], k.split()[0])]
+            if len(namesakes) == 1:
+                deal = self.by_team[(namesakes[0], team)]
+        if deal is None and len(key) >= 8:
+            # A name the roster cut short (Roy Robertson-Har): the one player on the team whose name
+            # begins with it.
+            namesakes = [k for k in self.team_names.get(team, ()) if k.startswith(key)]
+            if len(namesakes) == 1:
+                deal = self.by_team[(namesakes[0], team)]
+        return deal
+
+
 def write_contract(play, index, deal):
     """A contract in the game: slot y of PSA (salary) and PSB (prorated signing bonus) is year y of
     the deal, in $10,000s, and their sum is that year's cap hit; PCON is the length, PCYL the years
@@ -499,27 +534,10 @@ def import_roster(csv_path, roster_path, out_path, report_path=None, contracts_p
     if contracts_path:
         # Real contracts: by name on the player's team, else by name alone when only one player
         # has it; players without one get a minimum deal.
-        by_team_deals, by_name_deals = load_contracts(contracts_path)
-        nickname = {}
-        for i in range(team_table.count):
-            name = team_table.get(i, "TDNA")
-            nickname[team_table.get(i, "TGID")] = TEAM_RENAMES.get(name, name).lower()
-        team_names = {}
-        for key, team in by_team_deals:
-            team_names.setdefault(team, []).append(key)
+        contracts = Contracts(contracts_path, team_table)
         found = 0
         for i, p, t in assignments:
-            key = name_key(f"{p['first']} {p['last']}")
-            deal = by_team_deals.get((key, nickname[t]))
-            if deal is None and len(by_name_deals.get(key, [])) == 1:
-                deal = by_name_deals[key][0]
-            if deal is None:
-                # A short or nickname first name (Cam Heyward, Drew Ogletree, C.J. Okoye, Sauce
-                # Gardner): the one player of that last name on the team whose first name fits.
-                namesakes = [k for k in team_names.get(nickname[t], ())
-                             if k.split()[-1] == key.split()[-1] and first_names_fit(key.split()[0], k.split()[0])]
-                if len(namesakes) == 1:
-                    deal = by_team_deals[(namesakes[0], nickname[t])]
+            deal = contracts.find(p["first"], p["last"], t)
             found += deal is not None
             write_contract(play, i, deal or minimum_deal(p["years"]))
         print(f"contracts: {found} players matched, {len(assignments) - found} on minimum deals")

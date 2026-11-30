@@ -597,8 +597,10 @@ PPC_FUNC(sub_82B04600)
         }
     }
     // Dev (HC09_REPLAY_TEST): the clipboard's Gameday page is filled after each play ("Timeout", "Instant Replay").
-    static const bool replayTest = Hc09Env("HC09_REPLAY_TEST") != nullptr;
-    if (replayTest && Word(base, value) == kString && !std::strcmp(MemberOf(base, ctx.r6.u32), "mLabel") && Text(base, value) == "Instant Replay")
+    // =<label> (other than 1): that item instead, e.g. "Jump to SuperSim".
+    static const char* const replayTest = Hc09Env("HC09_REPLAY_TEST");
+    static const std::string replayItem = replayTest && std::strcmp(replayTest, "1") ? replayTest : "Instant Replay";
+    if (replayTest && Word(base, value) == kString && !std::strcmp(MemberOf(base, ctx.r6.u32), "mLabel") && Text(base, value) == replayItem)
     {
         const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch()).count();
         if (g_replayTestAt.load() == 0)   // once a game
@@ -606,7 +608,7 @@ PPC_FUNC(sub_82B04600)
             const char* slot = std::strstr(NameOf(base, object), "mcOption");
             g_replayTestSlot = slot ? std::max(std::atoi(slot + 8), 1) : 1;
             g_replayTestAt = now;
-            std::fprintf(stderr, "[replaytest] opening the instant replay (item %d)\n", g_replayTestSlot.load());
+            std::fprintf(stderr, "[replaytest] opening %s (item %d)\n", replayItem.c_str(), g_replayTestSlot.load());
         }
     }
     if (!name[0])

@@ -8,6 +8,7 @@
 
 #include "common/draft_picks.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -55,6 +56,38 @@ namespace hc09::edition
             return trades;
         }
 
+        struct DeadMoney
+        {
+            uint32_t now = 0, next = 0;  // this season's penalty and the next's, $10,000s
+            uint32_t charged = 0;        // all the team has charged against it this season (0: not known), $10,000s
+        };
+
+        // Team id -> its dead money (hc27\dead_money.txt: team id, this season's penalty and the next's, and
+        // optionally all the team has charged against it this season, in dollars).
+        const std::vector<std::pair<uint32_t, DeadMoney>>& DeadMoneys()
+        {
+            static const std::vector<std::pair<uint32_t, DeadMoney>> teams = [] {
+                std::vector<std::pair<uint32_t, DeadMoney>> list;
+                std::ifstream file("hc27\\dead_money.txt");
+                std::string line;
+                while (std::getline(file, line))
+                {
+                    if (line.empty() || line[0] == '#')
+                        continue;
+                    std::istringstream fields(line);
+                    uint64_t team = 0, now = 0, next = 0, charged = 0;
+                    if (!(fields >> team >> now >> next) || team < 1 || team > 32)
+                        continue;
+                    if (!(fields >> charged))
+                        charged = 0;
+                    list.push_back({ uint32_t(team), { uint32_t((now + 5000) / 10000), uint32_t((next + 5000) / 10000),
+                                                       uint32_t((charged + 5000) / 10000) } });
+                }
+                return list;
+            }();
+            return teams;
+        }
+
         uint32_t Be32(const uint8_t* p) { return uint32_t(p[0]) << 24 | p[1] << 16 | p[2] << 8 | p[3]; }
 
         struct Field
@@ -62,12 +95,66 @@ namespace hc09::edition
             uint32_t offset = 0, bits = 0;
         };
 
-        // A DRPK table in guest memory.
-        struct Picks
+        // A table in guest memory.
+        struct Table
         {
             uint8_t* records = nullptr;
             uint32_t recordBytes = 0, count = 0;
-            Field owner, original, number, year;  // DPID, DPOD, DPNM, DPYO
+
+            bool Read(uint8_t* table)
+            {
+                recordBytes = Be32(table + 4);
+                count = uint32_t(table[18]) << 8 | table[19];
+                const uint32_t fields = table[24];
+                if (recordBytes == 0 || recordBytes > 1024 || fields > 128)
+                    return false;
+                defs = table + 36;
+                fieldCount = fields;
+                records = table + 36 + fields * 16;
+                return true;
+            }
+
+            // A table the game is using: it keeps its tables apart from the database it loaded (whose
+            // directory then no longer leads to them) and puts them back together only to save. The table
+            // object, from its name (as in the directory, "MAET"): its records' address 8 bytes before, the
+            // record size at +4, the record's bits at +8, the capacity at +40 and the count at +44 (16-bit),
+            // the field definitions from +56.
+            bool ReadLive(uint8_t* name)
+            {
+                recordBytes = Be32(name + 4);
+                const uint32_t bits = Be32(name + 8), at = Be32(name - 8);
+                const uint32_t capacity = uint32_t(name[40]) << 8 | name[41];
+                count = uint32_t(name[44]) << 8 | name[45];
+                if (recordBytes == 0 || recordBytes > 1024 || bits > recordBytes * 8 || bits + 8 <= recordBytes * 8 || count > capacity ||
+                    at < 0x40000000 || uint64_t(at) + uint64_t(capacity) * recordBytes > 0xC0000000)
+                    return false;
+                defs = name + 56;
+                fieldCount = 0;
+                while (fieldCount < 128)
+                {
+                    const uint8_t* def = defs + fieldCount * 16;
+                    if (Be32(def) > 4 || Be32(def + 12) == 0 || Be32(def + 4) + Be32(def + 12) > bits)
+                        break;
+                    fieldCount++;
+                }
+                records = GuestToHost(at);
+                return fieldCount > 0;
+            }
+
+            // A field by its name as stored (reversed: "DIPD" is DPID).
+            bool Find(const char* name, Field& field) const
+            {
+                for (uint32_t f = 0; f < fieldCount; f++)
+                {
+                    const uint8_t* def = defs + f * 16;
+                    if (std::memcmp(def + 8, name, 4) == 0)
+                    {
+                        field = { Be32(def + 4), Be32(def + 12) };
+                        return field.bits > 0 && field.bits <= 32 && field.offset + field.bits <= recordBytes * 8;
+                    }
+                }
+                return false;
+            }
 
             uint32_t Get(uint32_t record, const Field& field) const
             {
@@ -94,33 +181,64 @@ namespace hc09::edition
                         base[bit / 8] &= uint8_t(~mask);
                 }
             }
+
+        private:
+            const uint8_t* defs = nullptr;
+            uint32_t fieldCount = 0;
+        };
+
+        // A DRPK table.
+        struct Picks : Table
+        {
+            Field owner, original, number, year;  // DPID, DPOD, DPNM, DPYO
         };
 
         bool ReadPicks(uint8_t* table, Picks& picks)
         {
-            picks.recordBytes = Be32(table + 4);
-            picks.count = uint32_t(table[18]) << 8 | table[19];
-            const uint32_t fields = table[24];
-            if (picks.count != 448 || picks.recordBytes == 0 || picks.recordBytes > 64 || fields > 32)
+            return picks.Read(table) && picks.count == 448 && picks.recordBytes <= 64 && picks.Find("DIPD", picks.owner) &&
+                   picks.Find("DOPD", picks.original) && picks.Find("MNPD", picks.number) && picks.Find("OYPD", picks.year);
+        }
+
+        // The dead money for a career's TEAM table (one with the 32 teams and their salary cap penalties),
+        // while no team has a penalty for this season. This season's penalty is what the team has charged
+        // against it beyond its team salary as the career starts (the 53 largest cap numbers of the players
+        // the career gave it), so that its cap room is the real one; the file's own figure without the
+        // team salary. Returns whether it changed the table.
+        bool ApplyDeadMoney(const Table& teams)
+        {
+            Field id, now, next, salary;  // TGID, TCP0 (this season's penalty), TCP1 (the next's), TMSA
+            if (DeadMoneys().empty() || teams.count < 32 || teams.count > 64 || !teams.Find("DIGT", id) || !teams.Find("0PCT", now) ||
+                !teams.Find("1PCT", next))
                 return false;
-            int found = 0;
-            for (uint32_t f = 0; f < fields; f++)
+            const bool salaries = teams.Find("ASMT", salary);
+            int32_t rows[33];
+            std::fill(std::begin(rows), std::end(rows), -1);
+            for (uint32_t r = 0; r < teams.count; r++)
             {
-                const uint8_t* def = table + 36 + f * 16;
-                Field field{ Be32(def + 4), Be32(def + 12) };
-                Field* slot = std::memcmp(def + 8, "DIPD", 4) == 0 ? &picks.owner
-                    : std::memcmp(def + 8, "DOPD", 4) == 0       ? &picks.original
-                    : std::memcmp(def + 8, "MNPD", 4) == 0       ? &picks.number
-                    : std::memcmp(def + 8, "OYPD", 4) == 0       ? &picks.year
-                                                                 : nullptr;
-                if (slot)
+                const uint32_t team = teams.Get(r, id);
+                if (team >= 1 && team <= 32)
                 {
-                    *slot = field;
-                    found++;
+                    if (teams.Get(r, now) != 0)
+                        return false;  // given before, or a team has released a player this season since
+                    rows[team] = int32_t(r);
                 }
             }
-            picks.records = table + 36 + fields * 16;
-            return found == 4;
+            if (std::count(std::begin(rows) + 1, std::end(rows), -1) != 0)
+                return false;
+            const auto clamp = [](uint64_t value, const Field& field) { return uint32_t(std::min<uint64_t>(value, (1ull << field.bits) - 1)); };
+            uint64_t total = 0;
+            for (const auto& [team, money] : DeadMoneys())
+            {
+                const uint32_t r = uint32_t(rows[team]);
+                const uint32_t teamSalary = salaries ? teams.Get(r, salary) : 0;
+                const uint32_t penalty = money.charged && teamSalary ? (money.charged > teamSalary ? money.charged - teamSalary : 0) : money.now;
+                teams.Set(r, now, clamp(penalty, now));
+                // The next season's may have one already: a player released as the career was made.
+                teams.Set(r, next, clamp(uint64_t(teams.Get(r, next)) + money.next, next));
+                total += penalty;
+            }
+            std::fprintf(stderr, "[hc27] career dead money: %zu teams, $%.1fM this season\n", DeadMoneys().size(), total / 100.0);
+            return true;
         }
 
         // The 2028 trades for one pick table, when its next draft is 2027 (Chicago's first-round pick
@@ -220,12 +338,22 @@ namespace hc09::edition
             bool changed = false;
             for (uint32_t t = 0; t < tables; t++)
             {
-                if (std::memcmp(directory + t * 8, "KPRD", 4) != 0)
-                    continue;
-                Picks picks;
                 uint8_t* table = data + Be32(directory + t * 8 + 4);
-                if (!ReadPicks(table, picks) || !Apply(picks))
+                if (table < data || table + 36 > db + size)
                     continue;
+                if (std::memcmp(directory + t * 8, "KPRD", 4) == 0)
+                {
+                    Picks picks;
+                    if (!ReadPicks(table, picks) || picks.records + size_t(picks.count) * picks.recordBytes > db + size || !Apply(picks))
+                        continue;
+                }
+                else
+                {
+                    Table teams;
+                    if (std::memcmp(directory + t * 8, "MAET", 4) != 0 || !teams.Read(table) ||
+                        teams.records + size_t(teams.count) * teams.recordBytes > db + size || !ApplyDeadMoney(teams))
+                        continue;
+                }
                 // The table runs up to the next one in the database (or the database's end).
                 uint8_t* end = db + size;
                 for (uint32_t other = 0; other < tables; other++)
@@ -243,11 +371,21 @@ namespace hc09::edition
 
     void ApplyDraftPickTrades()
     {
-        if (Trades().empty())
+        if (Trades().empty() && DeadMoneys().empty())
             return;
         // The databases are allocated from the game's heaps: pool and virtual (0x40000000-0x70000000) or
         // physical (0xA0000000-0xC0000000).
         const std::pair<uint32_t, uint32_t> heaps[] = { { 0x40000000, 0x70000000 }, { 0xA0000000, 0xC0000000 } };
+        // The live TEAM table (see Table::ReadLive) gets the dead money now, so the rest of the session has it.
+        if (!DeadMoneys().empty())
+            for (auto [low, high] : heaps)
+                for (uint32_t address = low + 8; address < high - 64; address += 4)
+                {
+                    uint8_t* name = GuestToHost(address);
+                    Table teams;
+                    if (std::memcmp(name, "MAET", 4) == 0 && teams.ReadLive(name) && ApplyDeadMoney(teams))
+                        break;
+                }
         for (auto [low, high] : heaps)
             for (uint32_t address = low; address < high - 64; address += 4)
             {
@@ -259,7 +397,7 @@ namespace hc09::edition
 
     void ApplyDraftPickTradesToSave(const std::filesystem::path& file)
     {
-        if (Trades().empty())
+        if (Trades().empty() && DeadMoneys().empty())
             return;
         std::vector<uint8_t> save;
         {

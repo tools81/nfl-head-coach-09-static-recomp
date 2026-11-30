@@ -793,8 +793,9 @@ namespace
         if (play.fumble && !fumbleShown)
             big = false, worth = false;   // a fumble the same team kept: no lower-third
         if (Logging())
-            std::fprintf(stderr, "[playlog] play: kind %d, %s, %d yards%s%s -> %s | %s | %s%s\n", int(play.kind), play.actor.c_str(), play.yards,
-                         play.touchdown ? ", touchdown" : "", play.picked ? ", intercepted" : "", name.c_str(), headline.c_str(), stats.c_str(),
+            std::fprintf(stderr, "[playlog] play: kind %d, %s, %d yards%s%s, side %d -> %s | %s | %s%s\n", int(play.kind), play.actor.c_str(), play.yards,
+                         play.touchdown ? ", touchdown" : "", play.picked ? ", intercepted" : "",
+                         SideOf(play.actor) >= 0 ? SideOf(play.actor) : play.possession, name.c_str(), headline.c_str(), stats.c_str(),
                          worth ? " (shown)" : "");
         // A scoring drive of three plays or more: after the play's own lower-third.
         auto driveSummary = [&] {

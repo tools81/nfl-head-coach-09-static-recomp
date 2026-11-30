@@ -227,6 +227,12 @@ PPC_FUNC(sub_82533ED0)
     if (base[machine + 48] && Word(base, machine + 32) == 1 && Word(base, machine + 36) == 5)
         LineUp(base);
     __imp__sub_82533ED0(ctx, base);
-    g_playState = int(Word(base, machine + 32));
+    const int state = int(Word(base, machine + 32));
+    // Dev (HC09_PLAY_STATE_LOG=1): each change of the play flow's state, timed.
+    static const bool log = Hc09Env("HC09_PLAY_STATE_LOG") != nullptr;
+    if (log && state != g_playState.load())
+        std::fprintf(stderr, "[playstate] %lld ms: %d -> %d (%s)\n", (long long)NowMs(), g_playState.load(), state,
+                     hc09::broadcast::Snapshot().down.c_str());
+    g_playState = state;
     g_playStateAt = NowMs();
 }

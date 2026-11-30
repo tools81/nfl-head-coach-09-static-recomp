@@ -32,9 +32,10 @@ the game's default: everything it needs goes in the `hc27` folder of the install
    seasons). The current season is the first one the pages show. A player is found by name on his
    team, or by name alone when he has moved, or by last name on his team when the first names
    differ but fit (Cam, Cameron). Players without a contract get the league minimum for their
-   experience. The game does not count dead money (the cap charges of players a team has
-   released), so a team that has a lot of it has that much more room than in reality. Without
-   `--contracts`, the 2008 contracts are dealt out again (see below).
+   experience. Dead money (the cap charges of players a team has released or traded) is not part
+   of the roster: `dead_money.py` (below) gives careers it. `update_contracts.py` (below) brings
+   the contracts of a built roster up to date. Without `--contracts`, the 2008 contracts are dealt
+   out again (see below).
 
    The team ratings Team Select shows (overall, offense, defense, and the position groups) are
    worked out from each team's best players at each position, and spread over the same range
@@ -227,6 +228,28 @@ the game's default: everything it needs goes in the `hc27` folder of the install
   ones, which HC27 gives a career the first time it is saved (a pre-season start makes the 2028
   picks itself; `src/common/draft_picks.cpp`). `--career <save>` instead applies both years' trades
   to an existing career saved in its first season (a `.bak` copy is kept).
+- `update_contracts.py` brings the contracts of `hc27/ROSTER`'s players up to date without
+  rebuilding it: save the Over The Cap pages again (step 2), run `otc_contracts.py`, then
+  `python tools/roster_import/update_contracts.py --roster hc27/ROSTER --contracts
+  tools/roster_import/data/contracts.csv` (`--dry-run` to see the changes first; a dated `.bak` copy
+  is kept). Each player on a team gets his contract as the pages have it now; players the pages no
+  longer list (released since the roster was made) keep theirs. A player traded during the season
+  counts against his new team only for what it pays him this season (DeForest Buckner: $2.7M of
+  $26.6M); the rest is his old team's dead money. Run `dead_money.py` after it.
+- `dead_money.py` writes `hc27/dead_money.txt`, the teams' salary cap penalties for 2026 and 2027,
+  from the same pages: `python tools/roster_import/dead_money.py --pages tools/roster_import/data/otc
+  --roster hc27/ROSTER --out hc27/dead_money.txt`. A career keeps each team's penalties for its
+  season and the next, and adds to them when a team releases a player, but starts with none; HC27
+  gives a career these the first time it is saved (`src/common/draft_picks.cpp`). 2027's is the
+  team's dead money. 2026's makes the team's cap room its real cap space: the league's cap less the
+  cap space is all the team has charged against it (players, dead money, practice squad and injured
+  reserve, less what it carried over from 2025, since the game has one cap for every team), and the
+  penalty is what of that the team salary the career starts with does not cover. The game counts the
+  53 largest cap numbers of a team as its salary, and a career fills each team to 75 players with
+  signings of its own, so HC27 works this out as the career is made; the file also has the figure
+  from the roster alone. Dead money of players the roster still has on the team (released since) is
+  left out, since they count with their contracts. Dead money after 2027 is not kept (the game has no
+  place for it).
 - `rookie_scale.py` writes `hc27/rookie_scale.txt`, the rookie wage scale: for each of the draft's
   224 picks, a four-year deal's total value, signing bonus and yearly salaries, taken from the 2026
   draft class's real contracts in `hc27/ROSTER` (ranked by value, so the nth largest is the nth

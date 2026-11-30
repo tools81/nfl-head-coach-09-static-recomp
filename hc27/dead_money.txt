@@ -1,0 +1,38 @@
+# Cap charges HC27 adds to each team's salary cap penalties when a career is first saved
+# (tools/roster_import/dead_money.py, from overthecap.com), in dollars: team id; 2026's penalty as
+# the roster has it (dead money and the charges of players the roster does not have, less the cap the
+# team carried over); 2027's (dead money); and all the team has charged against it in 2026
+# (the league's cap less the team's real cap space), from which HC27 works out this season's penalty
+# with the team salary the career starts with.
+1 30775088 366334 299085088  # bears: 26649958 dead, 12301664 other, 8176534 carried over, 2114912 cap space
+2 5969968 372627 294009968  # bengals: 13334814 dead, 8799673 other, 16164519 carried over, 7190032 cap space
+3 59043943 457114 296263943  # bills: 46140710 dead, 12774834 other, -128399 carried over, 4936057 cap space
+4 13376232 3042777 293296232  # broncos: 8114117 dead, 7579643 other, 2317528 carried over, 7903768 cap space
+5 94288715 51656262 289328715  # browns: 121562139 dead, 9973923 other, 37247347 carried over, 11871285 cap space
+6 10100659 630985 286150659  # buccaneers: 18227849 dead, 7368317 other, 15495507 carried over, 15049341 cap space
+7 93244982 22645341 294394982  # cardinals: 103485585 dead, 16068721 other, 26309324 carried over, 6805018 cap space
+8 20083170 897774 274943170  # chargers: 8845323 dead, 15171277 other, 3933430 carried over, 26256830 cap space
+9 28394458 93339 298834458  # chiefs: 17166297 dead, 11598244 other, 370083 carried over, 2365542 cap space
+10 66002176 7446503 264862176  # colts: 59821560 dead, 8044638 other, 1864022 carried over, 36337824 cap space
+11 30218032 617234 284498032  # cowboys: 47930340 dead, 12110479 other, 29822787 carried over, 16701968 cap space
+12 192893015 56926392 297673015  # dolphins: 190340144 dead, 9466749 other, 6913878 carried over, 3526985 cap space
+13 86648626 59736690 291378626  # eagles: 89315554 dead, 12229707 other, 14896635 carried over, 9821374 cap space
+14 81374703 25208178 268594703  # falcons: 73304151 dead, 11717200 other, 3646648 carried over, 32605297 cap space
+15 25327231 85003 261297231  # 49ers: 43930038 dead, 20760292 other, 39363099 carried over, 39902769 cap space
+16 61536185 3117229 295216185  # giants: 46884604 dead, 13646915 other, -1004666 carried over, 5983815 cap space
+17 64832072 758898 291232072  # jaguars: 61900528 dead, 11880012 other, 8948468 carried over, 9967928 cap space
+18 109369281 39005 291329281  # jets: 119321512 dead, 11886197 other, 21838428 carried over, 9870719 cap space
+19 28038951 2145948 268648951  # lions: 33646642 dead, 15608880 other, 21216571 carried over, 32551049 cap space
+20 51005126 9955996 294645126  # packers: 49685045 dead, 14379545 other, 13059464 carried over, 6554874 cap space
+21 30397677 486329 297197677  # panthers: 28995562 dead, 12185829 other, 10783714 carried over, 4002323 cap space
+22 8005061 525522 295795061  # patriots: 45363203 dead, 13730953 other, 51089095 carried over, 5404939 cap space
+23 55456217 455537 291726217  # raiders: 61638996 dead, 7049306 other, 13232085 carried over, 9473783 cap space
+24 14881515 2697920 297951515  # rams: 14961069 dead, 12328276 other, 12407830 carried over, 3248485 cap space
+25 20542013 623124 296232013  # ravens: 21900422 dead, 11505566 other, 12863975 carried over, 4967987 cap space
+26 13049960 314634 278039960  # commanders: 27830720 dead, 12187606 other, 26968366 carried over, 23160040 cap space
+27 119023394 7215451 293813394  # saints: 102461335 dead, 32084608 other, 15522549 carried over, 7386606 cap space
+28 4078056 928457 288058056  # seahawks: 7316885 dead, 9974944 other, 13213773 carried over, 13141944 cap space
+29 15554760 691783 291384760  # steelers: 23467601 dead, 11978718 other, 19891559 carried over, 9815240 cap space
+30 31357379 28073434 262277379  # titans: 61920910 dead, 10986680 other, 41550211 carried over, 38922621 cap space
+31 54679325 8414077 296199325  # vikings: 53897994 dead, 13966060 other, 13184729 carried over, 5000675 cap space
+32 80004454 642251 293504454  # texans: 69629906 dead, 19236616 other, 8862068 carried over, 7695546 cap space
