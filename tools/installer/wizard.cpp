@@ -4,6 +4,8 @@
 //                                    ready, progress, finish)
 //   HC09Setup.exe --update <folder>  update an existing install to the latest release (started by
 //                                    HC09.exe when automatic update checks are enabled)
+//   HC09Setup.exe --rebuild <folder> recompile and rebuild it as it is, with the game patch files in its
+//                                    patches folder (started by HC09.exe when they have changed)
 
 #include <windows.h>
 #include <commctrl.h>
@@ -565,7 +567,7 @@ namespace
     {
         if (message == WM_APP_NEXT_TEXT)
         {
-            SetNextLabel(dialog, g.updateMode || IsReleaseInstall(g.options.root) ? L"&Update" : L"&Install");
+            SetNextLabel(dialog, g.options.rebuild ? L"&Rebuild" : g.updateMode || IsReleaseInstall(g.options.root) ? L"&Update" : L"&Install");
             return TRUE;
         }
         if (message != WM_NOTIFY)
@@ -575,7 +577,13 @@ namespace
         case PSN_SETACTIVE:
         {
             std::wstring text;
-            if (g.updateMode)
+            if (g.options.rebuild)
+            {
+                text = L"Rebuild the installation in:\r\n    " + g.options.root.wstring() + L"\r\n\r\n";
+                text += L"The game is recompiled with the game patch files in its patches folder and rebuilt. Its version stays as it is, "
+                        L"and your saves (build\\userdata) are kept.";
+            }
+            else if (g.updateMode)
             {
                 text = L"Update the installation in:\r\n    " + g.options.root.wstring() + L"\r\n\r\n";
                 text += L"From version " HC09_VERSION_W L" to " + (g.targetRelease.empty() ? L"the latest release" : g.targetRelease) + L".\r\n\r\n";
@@ -677,7 +685,7 @@ namespace
                 g.worker.join();
             g.running = false;
             g.succeeded = wParam != 0;
-            SetDlgItemTextW(dialog, IDC_PROG_STEP, g.succeeded ? (g.updateMode ? L"The update is complete." : L"Installation is complete.")
+            SetDlgItemTextW(dialog, IDC_PROG_STEP, g.succeeded ? (g.options.rebuild ? L"The rebuild is complete." : g.updateMode ? L"The update is complete." : L"Installation is complete.")
                 : L"Setup did not finish. The log below says why; click Back to change your choices, or Next to try again.");
             if (g.succeeded)
                 SetNextLabel(dialog, L"&Next >");
@@ -695,7 +703,7 @@ namespace
                 {
                     // Try again after a failure.
                     SetButtons(dialog, 0);
-                    SetNextLabel(dialog, g.updateMode || IsReleaseInstall(g.options.root) ? L"&Update" : L"&Install");
+                    SetNextLabel(dialog, g.options.rebuild ? L"&Rebuild" : g.updateMode || IsReleaseInstall(g.options.root) ? L"&Update" : L"&Install");
                     StartPipeline(dialog);
                     SetResult(dialog, -1);
                 }
@@ -730,7 +738,8 @@ namespace
         if (message == WM_INITDIALOG)
         {
             ApplyTitleFont(dialog);
-            SetDlgItemTextW(dialog, IDC_TITLE, g.updateMode ? L"The NFL Head Coach 09 Recompilation has been updated"
+            SetDlgItemTextW(dialog, IDC_TITLE, g.options.rebuild ? L"The NFL Head Coach 09 Recompilation has been rebuilt"
+                                          : g.updateMode ? L"The NFL Head Coach 09 Recompilation has been updated"
                                                             : L"Completing the NFL Head Coach 09 Recompilation Setup Wizard");
             CheckDlgButton(dialog, IDC_FIN_LAUNCH, BST_CHECKED);
             return TRUE;
@@ -769,7 +778,9 @@ namespace
         page.pfnDlgProc = procedure;
         // A wizard's title bar shows the page's title: the product name on every page.
         page.dwFlags = PSP_USETITLE;
-        page.pszTitle = g.updateMode ? L"NFL Head Coach 09 Recompilation Update" : L"NFL Head Coach 09 Recompilation Setup";
+        page.pszTitle = g.options.rebuild ? L"NFL Head Coach 09 Recompilation Rebuild"
+                      : g.updateMode      ? L"NFL Head Coach 09 Recompilation Update"
+                                          : L"NFL Head Coach 09 Recompilation Setup";
         if (title)
         {
             page.dwFlags |= PSP_USEHEADERTITLE | PSP_USEHEADERSUBTITLE;
@@ -839,16 +850,17 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
             LocalFree(argv);
             return ok ? 0 : 1;
         }
-        if (_wcsicmp(argv[i], L"--update") == 0 && i + 1 < argc)
+        if ((_wcsicmp(argv[i], L"--update") == 0 || _wcsicmp(argv[i], L"--rebuild") == 0) && i + 1 < argc)
         {
             g.updateMode = true;
             g.options.update = true;
+            g.options.rebuild = _wcsicmp(argv[i], L"--rebuild") == 0;
             g.options.root = std::filesystem::path(argv[++i]).lexically_normal();
         }
     }
     if (g.updateMode)
     {
-        if (RelaunchFromTemp(L"--update \"" + g.options.root.wstring() + L"\""))
+        if (RelaunchFromTemp((g.options.rebuild ? L"--rebuild \"" : L"--update \"") + g.options.root.wstring() + L"\""))
             return 0;
         // The update keeps the disc image and update preference from hc09.ini.
         const Settings settings = LoadSettings(g.options.root);
@@ -865,7 +877,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
     INITCOMMONCONTROLSEX controls{ sizeof(controls), ICC_LISTVIEW_CLASSES | ICC_PROGRESS_CLASS | ICC_STANDARD_CLASSES };
     InitCommonControlsEx(&controls);
     g.requirements = CheckRequirements(g.toolchain);
-    if (g.updateMode)
+    if (g.updateMode && !g.options.rebuild)
         if (const auto tag = LatestReleaseTag(8000))
             g.targetRelease = std::wstring(tag->begin(), tag->end());
 
@@ -881,9 +893,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
         pages.push_back(Page(IDD_ISO, IsoPage, L"Game Disc Image", L"Select your NFL Head Coach 09 disc image to import the game from."));
         pages.push_back(Page(IDD_OPTIONS, OptionsPage, L"Options", L"Choose how the game is kept up to date."));
     }
-    pages.push_back(Page(IDD_READY, ReadyPage, g.updateMode ? L"Ready to Update" : L"Ready to Install",
+    pages.push_back(Page(IDD_READY, ReadyPage, g.options.rebuild ? L"Ready to Rebuild" : g.updateMode ? L"Ready to Update" : L"Ready to Install",
         L"Review your choices, then start."));
-    pages.push_back(Page(IDD_PROGRESS, ProgressPage, g.updateMode ? L"Updating" : L"Installing",
+    pages.push_back(Page(IDD_PROGRESS, ProgressPage, g.options.rebuild ? L"Rebuilding" : g.updateMode ? L"Updating" : L"Installing",
         L"Please wait while the game is downloaded, imported and built."));
     pages.push_back(Page(IDD_FINISH, FinishPage));
 
@@ -893,7 +905,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
     sheet.dwFlags = PSH_WIZARD97 | PSH_WATERMARK | PSH_HEADER | PSH_USEHBMWATERMARK | PSH_USEHBMHEADER | PSH_PROPSHEETPAGE | PSH_USEICONID;
     sheet.hInstance = instance;
     sheet.pszIcon = MAKEINTRESOURCEW(IDI_SETUP);
-    sheet.pszCaption = g.updateMode ? L"NFL Head Coach 09 Recompilation Update" : L"NFL Head Coach 09 Recompilation Setup";
+    sheet.pszCaption = g.options.rebuild ? L"NFL Head Coach 09 Recompilation Rebuild"
+                       : g.updateMode      ? L"NFL Head Coach 09 Recompilation Update"
+                                           : L"NFL Head Coach 09 Recompilation Setup";
     sheet.nPages = UINT(pages.size());
     sheet.ppsp = pages.data();
     sheet.hbmWatermark = watermark;

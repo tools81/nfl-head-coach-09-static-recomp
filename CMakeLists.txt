@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(HC09Recomp VERSION 1.11.0 LANGUAGES C CXX)
+project(HC09Recomp VERSION 1.12.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -48,6 +48,7 @@ set(HC09_HOST_SOURCES
     src/common/tv_camera.cpp src/common/extra_point.cpp src/common/weather.cpp
     src/common/draft_picks.cpp
     src/common/edition.cpp
+    src/common/game_patches.cpp
     src/common/fifth_year_option.cpp
     src/common/season17.cpp
     src/common/rookie_scale.cpp

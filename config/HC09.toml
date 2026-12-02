@@ -6,6 +6,9 @@
 file_path = "../build/extracted/default.xex"
 out_directory_path = "../ppc"
 switch_table_file_path = "HC09_switch_tables.toml"
+# Xenia game patch files (<title id>*.patch.toml, as Xenia's patches folder holds them): their enabled
+# patches are recompiled in, and ppc/ppc_game_patches.cpp lists them for the game to write at startup.
+game_patches_directory_path = "../patches"
 
 skip_lr = false
 skip_msr = false

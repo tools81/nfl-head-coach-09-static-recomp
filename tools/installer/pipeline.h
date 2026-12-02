@@ -35,6 +35,8 @@ namespace hc09::setup
         bool autoUpdate = false;
         bool desktopShortcut = true;
         bool update = false;         // update an existing install to the latest release
+        bool rebuild = false;        // with update: keep the installed version, only recompile and rebuild it
+                                     // (for game patch files added or changed since it was built)
     };
 
     // Free bytes on the volume holding `path` (or its nearest existing parent).

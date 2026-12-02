@@ -1,8 +1,650 @@
 diff --git a/XenonRecomp/recompiler.cpp b/XenonRecomp/recompiler.cpp
-index fa91527..b73bc81 100644
+index fa91527..c14f14a 100644
 --- a/XenonRecomp/recompiler.cpp
 +++ b/XenonRecomp/recompiler.cpp
-@@ -609,7 +609,7 @@ bool Recompiler::Recompile(
+@@ -1,6 +1,13 @@
+ #include "pch.h"
+ #include "recompiler.h"
+ #include <xex_patcher.h>
++#include <cstdlib>
++#include <cstring>
++#include <iterator>
++#include <map>
++#include <regex>
++#include <set>
++#include <string_view>
+ 
+ static uint64_t ComputeMask(uint32_t mstart, uint32_t mstop)
+ {
+@@ -90,9 +97,596 @@ bool Recompiler::LoadConfig(const std::string_view& configFilePath)
+     }
+ 
+     image = Image::ParseImage(file.data(), file.size());
++    return ApplyGamePatches();
++}
++
++namespace
++{
++    // One write of a game patch: bytes for guest memory at an address.
++    struct GamePatchWrite
++    {
++        uint32_t address;
++        std::vector<uint8_t> bytes;
++    };
++
++    // Xenia's module hash (UserModule::CalculateHash), which a patch file names: XXH3 of the code pages as
++    // loaded, whose import thunks Xenia has rewritten to "sc 2; blr; nop; nop".
++    uint64_t XeniaModuleHash(const Image& image)
++    {
++        if (image.code_pages_end <= image.code_pages_begin || image.code_pages_begin < image.base)
++            return 0;
++        const size_t begin = image.code_pages_begin - image.base;
++        const size_t end = std::min<size_t>(image.code_pages_end - image.base, image.size);
++        if (end <= begin)
++            return 0;
++        std::vector<uint8_t> code(image.data.get() + begin, image.data.get() + end);
++        static constexpr uint8_t thunk[16] = { 0x44, 0x00, 0x00, 0x42, 0x4E, 0x80, 0x00, 0x20, 0x60, 0x00, 0x00, 0x00, 0x60, 0x00, 0x00, 0x00 };
++        for (uint32_t address : image.import_thunks)
++        {
++            if (address >= image.code_pages_begin && address - image.code_pages_begin + sizeof(thunk) <= code.size())
++                memcpy(code.data() + (address - image.code_pages_begin), thunk, sizeof(thunk));
++        }
++        return XXH3_64bits(code.data(), code.size());
++    }
++
++    // UTF-8 to UTF-16 code units (Xenia's u16string values).
++    std::u16string Utf16(std::string_view text)
++    {
++        std::u16string result;
++        for (size_t i = 0; i < text.size();)
++        {
++            const uint8_t lead = uint8_t(text[i]);
++            const size_t length = lead < 0x80 ? 1 : (lead >> 5) == 6 ? 2 : (lead >> 4) == 14 ? 3 : (lead >> 3) == 30 ? 4 : 1;
++            uint32_t code = length == 1 ? lead : length == 2 ? lead & 0x1F : length == 3 ? lead & 0x0F : lead & 0x07;
++            for (size_t k = 1; k < length && i + k < text.size(); k++)
++                code = (code << 6) | (uint8_t(text[i + k]) & 0x3F);
++            i += length;
++            if (code >= 0x10000)
++            {
++                code -= 0x10000;
++                result += char16_t(0xD800 + (code >> 10));
++                result += char16_t(0xDC00 + (code & 0x3FF));
++            }
++            else
++            {
++                result += char16_t(code);
++            }
++        }
++        return result;
++    }
++
++    // A patch's writes, read as Xenia's PatchDB does: every value type, in the order Xenia reads them (its type
++    // names sorted), so where two writes overlap the later one wins there too.
++    bool ReadGamePatchWrites(const toml::table& patch, std::vector<GamePatchWrite>& writes, std::string& error)
++    {
++        static constexpr std::string_view types[] = { "array", "be16", "be32", "be64", "be8", "f32", "f64", "string", "u16string" };
++        for (const std::string_view type : types)
++        {
++            const auto* entries = patch.get_as<toml::array>(type);
++            if (entries == nullptr)
++                continue;
++            for (const auto& node : *entries)
++            {
++                const auto* entry = node.as_table();
++                if (entry == nullptr)
++                    continue;
++                const auto address = (*entry)["address"].value_exact<int64_t>();
++                if (!address)
++                {
++                    error = fmt::format("a {} entry has no integer address", type);
++                    return false;
++                }
++                const toml::node* value = entry->get("value");
++                if (value == nullptr)
++                {
++                    error = fmt::format("the {} entry for {:08X} has no value", type, uint32_t(*address));
++                    return false;
++                }
++
++                GamePatchWrite write{ uint32_t(*address), {} };
++                auto bigEndian = [&](uint64_t bits, size_t size)
++                    {
++                        for (size_t i = 0; i < size; i++)
++                            write.bytes.push_back(uint8_t(bits >> (8 * (size - 1 - i))));
++                    };
++                if (type.substr(0, 2) == "be")
++                {
++                    const auto integer = value->value_exact<int64_t>();
++                    if (!integer)
++                    {
++                        error = fmt::format("the {} value for {:08X} is not an integer", type, write.address);
++                        return false;
++                    }
++                    bigEndian(uint64_t(*integer), type == "be8" ? 1 : type == "be16" ? 2 : type == "be32" ? 4 : 8);
++                }
++                else if (type == "f32" || type == "f64")
++                {
++                    // An integer is taken as its value; anything else as 0 (as Xenia does).
++                    double number = 0.0;
++                    if (const auto floating = value->value_exact<double>())
++                        number = *floating;
++                    else if (const auto integer = value->value_exact<int64_t>())
++                        number = double(*integer);
++                    if (type == "f32")
++                    {
++                        const float single = float(number);
++                        uint32_t bits;
++                        memcpy(&bits, &single, sizeof(bits));
++                        bigEndian(bits, 4);
++                    }
++                    else
++                    {
++                        uint64_t bits;
++                        memcpy(&bits, &number, sizeof(bits));
++                        bigEndian(bits, 8);
++                    }
++                }
++                else
++                {
++                    const auto text = value->value_exact<std::string>();
++                    if (!text)
++                    {
++                        error = fmt::format("the {} value for {:08X} is not a string", type, write.address);
++                        return false;
++                    }
++                    if (type == "string")
++                    {
++                        write.bytes.assign(text->begin(), text->end());
++                    }
++                    else if (type == "u16string")
++                    {
++                        // Xenia copies its host's (little-endian) UTF-16 code units as they are.
++                        for (const char16_t unit : Utf16(*text))
++                        {
++                            write.bytes.push_back(uint8_t(unit));
++                            write.bytes.push_back(uint8_t(unit >> 8));
++                        }
++                    }
++                    else
++                    {
++                        // array: hex digits, an optional 0x first; an odd last digit is a byte of its own.
++                        std::string_view digits = *text;
++                        if (digits.substr(0, 2) == "0x")
++                            digits.remove_prefix(2);
++                        while (!digits.empty())
++                        {
++                            const size_t count = digits.size() > 1 ? 2 : 1;
++                            uint8_t byte = 0;
++                            const auto result = std::from_chars(digits.data(), digits.data() + count, byte, 16);
++                            if (result.ec != std::errc() || result.ptr != digits.data() + count)
++                            {
++                                error = fmt::format("the array value for {:08X} is not hex digits", write.address);
++                                return false;
++                            }
++                            write.bytes.push_back(byte);
++                            digits.remove_prefix(count);
++                        }
++                    }
++                }
++                writes.push_back(std::move(write));
++            }
++        }
++        return true;
++    }
++
++    // The control flow of an instruction, as much as finding a function's code needs.
++    struct InstructionFlow
++    {
++        bool call = false;          // bl, bcl (returns to the next instruction)
++        bool branch = false;        // b, bc: control may go to target
++        bool fallsThrough = true;   // control may go on to the next instruction
++        uint32_t target = 0;
++    };
++
++    InstructionFlow DecodeFlow(uint32_t address, uint32_t instruction)
++    {
++        InstructionFlow flow;
++        const uint32_t op = instruction >> 26;
++        const bool always = ((instruction >> 21) & 0x14) == 0x14; // BO: no condition, no counter
++        if (op == 18)
++        {
++            int32_t offset = int32_t(instruction & 0x03FFFFFC);
++            if (offset & 0x02000000)
++                offset -= 0x04000000;
++            flow.target = (instruction & 2) ? uint32_t(offset) : address + offset;
++            if (instruction & 1)
++                flow.call = true;
++            else
++                flow.branch = true, flow.fallsThrough = false;
++        }
++        else if (op == 16)
++        {
++            int32_t offset = int32_t(instruction & 0xFFFC);
++            if (offset & 0x8000)
++                offset -= 0x10000;
++            flow.target = (instruction & 2) ? uint32_t(offset) : address + offset;
++            if (instruction & 1)
++                flow.call = true;
++            else
++                flow.branch = true, flow.fallsThrough = !always;
++        }
++        else if (op == 19)
++        {
++            const uint32_t extended = (instruction >> 1) & 0x3FF;
++            if ((extended == 16 || extended == 528) && !(instruction & 1)) // bclr, bcctr
++                flow.fallsThrough = !always;
++        }
++        return flow;
++    }
++
++    std::string CppString(std::string_view text)
++    {
++        std::string result = "\"";
++        for (const char c : text)
++        {
++            if (c == '"' || c == '\\')
++                result += '\\', result += c;
++            else if (uint8_t(c) < 0x20 || uint8_t(c) >= 0x7F)
++                result += fmt::format("\\{:03o}", uint8_t(c));
++            else
++                result += c;
++        }
++        return result + "\"";
++    }
++}
++
++bool Recompiler::ApplyGamePatches()
++{
++    if (config.gamePatchesDirectoryPath.empty())
++        return true;
++    gamePatchesConfigured = true;
++    unpatchedImage.assign(image.data.get(), image.data.get() + image.size);
++
++    const std::filesystem::path directory = std::filesystem::path(config.directoryPath) / config.gamePatchesDirectoryPath;
++    const uint64_t moduleHash = XeniaModuleHash(image);
++    fmt::println("Game patches in {}: title {:08X}, module hash {:016X}", directory.string(), image.title_id, moduleHash);
++
++    // As Xenia finds them: files named <title id (8 hex digits)>...patch.toml.
++    std::vector<std::filesystem::path> files;
++    std::error_code ec;
++    static const std::regex fileName("^[A-Fa-f0-9]{8}.*\\.patch\\.toml$");
++    for (const auto& entry : std::filesystem::directory_iterator(directory, ec))
++    {
++        if (entry.is_regular_file(ec) && std::regex_match(entry.path().filename().string(), fileName))
++            files.push_back(entry.path());
++    }
++    // By their UTF-8 names, which the game also fingerprints (to notice the files changing after the build).
++    std::sort(files.begin(), files.end(), [](const auto& lhs, const auto& rhs) { return lhs.filename().u8string() < rhs.filename().u8string(); });
++
++    uint64_t fingerprint = 0;
++    for (const auto& path : files)
++    {
++        const std::string name = path.filename().u8string();
++        std::ifstream stream(path, std::ios::binary);
++        const std::string text((std::istreambuf_iterator<char>(stream)), std::istreambuf_iterator<char>());
++        fingerprint = XXH3_64bits_withSeed(name.data(), name.size(), fingerprint);
++        fingerprint = XXH3_64bits_withSeed(text.data(), text.size(), fingerprint);
++
++        toml::table file;
++#if TOML_EXCEPTIONS
++        try
++        {
++            file = toml::parse(text, path.string());
++        }
++        catch (const toml::parse_error& error)
++        {
++            fmt::println("  {}: not read ({}); skipped", name, error.description());
++            continue;
++        }
++#else
++        auto parsed = toml::parse(text, path.string());
++        if (!parsed)
++        {
++            fmt::println("  {}: not read ({}); skipped", name, parsed.error().description());
++            continue;
++        }
++        file = std::move(parsed).table();
++#endif
++
++        const auto titleId = file["title_id"].value_exact<std::string>();
++        const auto titleName = file["title_name"].value_exact<std::string>();
++        const toml::node* hashes = file.get("hash");
++        if (!titleId || !titleName || hashes == nullptr)
++        {
++            fmt::println("  {}: has no title_name, title_id or hash; skipped", name);
++            continue;
++        }
++        if (uint32_t(std::strtoul(titleId->c_str(), nullptr, 16)) != image.title_id)
++        {
++            fmt::println("  {}: for title {}, not this game; skipped", name, *titleId);
++            continue;
++        }
++        bool hashMatches = false;
++        std::string listed;
++        auto checkHash = [&](const toml::node& node)
++            {
++                const auto hash = node.value_exact<std::string>();
++                if (!hash || hash->empty())
++                    return;
++                listed += (listed.empty() ? "" : ", ") + *hash;
++                if (std::strtoull(hash->c_str(), nullptr, 16) == moduleHash)
++                    hashMatches = true;
++            };
++        if (const auto* array = hashes->as_array())
++        {
++            for (const auto& node : *array)
++                checkHash(node);
++        }
++        else
++        {
++            checkHash(*hashes);
++        }
++        if (!hashMatches)
++        {
++            fmt::println("  {}: made for module hash {} (another version of the game), not {:016X}; skipped", name, listed, moduleHash);
++            continue;
++        }
++
++        const auto* patches = file.get_as<toml::array>("patch");
++        if (patches == nullptr)
++            continue;
++        for (const auto& node : *patches)
++        {
++            const auto* patch = node.as_table();
++            if (patch == nullptr)
++                continue;
++            const std::string patchName = (*patch)["name"].value_exact<std::string>().value_or("");
++            if (!(*patch)["is_enabled"].value_exact<bool>().value_or(false))
++            {
++                fmt::println("  {}: off: {}", name, patchName);
++                continue;
++            }
++            std::vector<GamePatchWrite> writes;
++            std::string error;
++            if (!ReadGamePatchWrites(*patch, writes, error))
++            {
++                fmt::println("  {}: SKIPPED {}: {}", name, patchName, error);
++                continue;
++            }
++            // Only the image exists before the game runs (Xenia also writes only to memory already there).
++            const auto outside = std::find_if(writes.begin(), writes.end(), [&](const GamePatchWrite& write)
++                {
++                    return write.address < image.base || size_t(write.address) + write.bytes.size() > image.base + image.size;
++                });
++            if (outside != writes.end())
++            {
++                fmt::println("  {}: SKIPPED {}: it writes to {:08X}, outside the game's image", name, patchName, outside->address);
++                continue;
++            }
++            for (const auto& write : writes)
++            {
++                memcpy(image.data.get() + (write.address - image.base), write.bytes.data(), write.bytes.size());
++                for (size_t i = 0; i < write.bytes.size(); i++)
++                    gamePatchedWords.insert(uint32_t(write.address + i) & ~3u);
++            }
++            gamePatchNames.push_back(fmt::format("{}: {}", name, patchName));
++            fmt::println("  {}: on: {} ({} writes)", name, patchName, writes.size());
++        }
++    }
++    gamePatchFingerprint = fingerprint;
+     return true;
+ }
+ 
++bool Recompiler::AnalyseGamePatches()
++{
++    if (gamePatchedWords.empty())
++        return true;
++
++    const size_t imageEnd = image.base + image.size;
++    std::vector<std::pair<size_t, size_t>> ranges;
++    ranges.reserve(functions.size());
++    for (const auto& fn : functions)
++        ranges.emplace_back(fn.base, fn.base + fn.size);
++    std::sort(ranges.begin(), ranges.end());
++
++    // The function whose range holds an address (the nearest start before it, where functions overlap).
++    auto owner = [&](size_t address) -> const std::pair<size_t, size_t>*
++        {
++            auto it = std::upper_bound(ranges.begin(), ranges.end(), std::make_pair(address, SIZE_MAX));
++            for (int i = 0; i < 16 && it != ranges.begin(); i++)
++            {
++                --it;
++                if (address >= it->first && address < it->second)
++                    return &*it;
++            }
++            return nullptr;
++        };
++    auto isFunction = [&](size_t address)
++        {
++            const auto symbol = image.symbols.find(address);
++            return symbol != image.symbols.end() && symbol->address == address && symbol->type == Symbol_Function;
++        };
++    auto word = [&](size_t address) { return ByteSwap(*reinterpret_cast<const uint32_t*>(image.data.get() + (address - image.base))); };
++
++    // The code control reaches from an entry without calls (through branches and falling through), up to the
++    // starts of other functions (tail calls) and the home function's own range (its code already). Code in the
++    // middle of another function that a patch branches to is taken in too: the function gets a copy of it.
++    bool ok = true;
++    auto discover = [&](size_t entry, size_t homeBegin, size_t homeEnd, std::set<size_t>& code, std::vector<size_t>& calls)
++        {
++            std::vector<size_t> work{ entry };
++            while (!work.empty())
++            {
++                const size_t address = work.back();
++                work.pop_back();
++                if (address >= homeBegin && address < homeEnd)
++                    continue;
++                if (address != entry && isFunction(address))
++                    continue;
++                if (address < image.base || address + 4 > imageEnd || (address & 3) != 0)
++                {
++                    fmt::println("ERROR: game patch code from {:X} goes to {:X}, outside the game's image", entry, address);
++                    ok = false;
++                    continue;
++                }
++                if (!code.insert(address).second)
++                    continue;
++                const uint32_t instruction = word(address);
++                if (instruction == 0)
++                {
++                    fmt::println("ERROR: game patch code from {:X} runs into empty memory at {:X}", entry, address);
++                    ok = false;
++                    continue;
++                }
++                const InstructionFlow flow = DecodeFlow(uint32_t(address), instruction);
++                if (flow.call)
++                    calls.push_back(flow.target);
++                if (flow.branch)
++                    work.push_back(flow.target);
++                if (flow.fallsThrough)
++                    work.push_back(address + 4);
++            }
++        };
++
++    // Patched instructions of existing functions: calls to new code, and branches out of the function (to new code
++    // that branches back, or to another function's middle).
++    std::vector<uint32_t> patched(gamePatchedWords.begin(), gamePatchedWords.end());
++    std::sort(patched.begin(), patched.end());
++    std::map<size_t, std::set<size_t>> chunkCode;
++    std::vector<size_t> calls;
++    for (const uint32_t address : patched)
++    {
++        const auto* home = owner(address);
++        if (home == nullptr)
++            continue;
++        const InstructionFlow flow = DecodeFlow(address, word(address));
++        if (flow.call && !isFunction(flow.target))
++            calls.push_back(flow.target);
++        if (flow.branch && (flow.target < home->first || flow.target >= home->second) && !isFunction(flow.target))
++            discover(flow.target, home->first, home->second, chunkCode[home->first], calls);
++    }
++
++    // Called code that is not a function yet: new functions, and what they call in turn.
++    std::map<size_t, std::set<size_t>> newCode;
++    while (!calls.empty())
++    {
++        const size_t entry = calls.back();
++        calls.pop_back();
++        if (isFunction(entry) || newCode.count(entry) != 0)
++            continue;
++        auto& code = newCode[entry];
++        discover(entry, 0, 0, code, calls);
++        image.symbols.emplace(fmt::format("sub_{:X}", entry), entry, 4, Symbol_Function);
++    }
++
++    auto toRanges = [](const std::set<size_t>& code)
++        {
++            std::vector<std::pair<size_t, size_t>> runs;
++            for (const size_t address : code)
++            {
++                if (!runs.empty() && runs.back().second == address)
++                    runs.back().second += 4;
++                else
++                    runs.emplace_back(address, address + 4);
++            }
++            return runs;
++        };
++    size_t chunkCount = 0;
++    for (const auto& [base, code] : chunkCode)
++    {
++        auto runs = toRanges(code);
++        for (const auto& run : runs)
++            gamePatchCodeEnd = (std::max)(gamePatchCodeEnd, run.second);
++        chunkCount += runs.size();
++        functionChunks[base] = std::move(runs);
++    }
++    for (const auto& [entry, code] : newCode)
++    {
++        // The run from the entry on is the function's range; anything else (before it, or apart) its chunks.
++        auto runs = toRanges(code);
++        size_t end = entry + 4;
++        std::vector<std::pair<size_t, size_t>> chunks;
++        for (const auto& run : runs)
++        {
++            gamePatchCodeEnd = (std::max)(gamePatchCodeEnd, run.second);
++            if (entry >= run.first && entry < run.second)
++            {
++                end = run.second;
++                if (run.first < entry)
++                    chunks.emplace_back(run.first, entry);
++            }
++            else
++            {
++                chunks.emplace_back(run);
++            }
++        }
++        functions.emplace_back(entry, end - entry);
++        auto symbol = image.symbols.find(entry);
++        if (symbol != image.symbols.end() && symbol->address == entry)
++        {
++            image.symbols.erase(symbol);
++            image.symbols.emplace(fmt::format("sub_{:X}", entry), entry, end - entry, Symbol_Function);
++        }
++        if (!chunks.empty())
++            functionChunks[entry] = std::move(chunks);
++    }
++    fmt::println("Game patches: {} functions with {} code ranges of patches, {} new functions", chunkCode.size(), chunkCount, newCode.size());
++    return ok;
++}
++
++bool Recompiler::InFunction(const Function& fn, size_t address) const
++{
++    if (address >= fn.base && address < fn.base + fn.size)
++        return true;
++    const auto chunks = functionChunks.find(fn.base);
++    if (chunks == functionChunks.end())
++        return false;
++    for (const auto& [begin, end] : chunks->second)
++    {
++        if (address >= begin && address < end)
++            return true;
++    }
++    return false;
++}
++
++void Recompiler::SaveGamePatches()
++{
++    if (!gamePatchesConfigured)
++        return;
++
++    // What differs from the image as loaded, in runs (short gaps joined), for the runtime to write into memory.
++    std::vector<std::pair<size_t, size_t>> runs;
++    for (size_t i = 0; i < unpatchedImage.size(); i++)
++    {
++        if (unpatchedImage[i] == image.data[i])
++            continue;
++        if (!runs.empty() && i - runs.back().second < 16)
++            runs.back().second = i + 1;
++        else
++            runs.emplace_back(i, i + 1);
++    }
++
++    println("// GENERATED by XenonRecomp: the game patches (Xenia patch files) recompiled into this build.");
++    println("#include <cstddef>");
++    println("#include <cstdint>\n");
++    println("extern \"C\" const uint64_t PPCGamePatchFingerprint = 0x{:X}ull;\n", gamePatchFingerprint);
++    println("extern \"C\" const char* const PPCGamePatchNames[] = {{");
++    for (const auto& name : gamePatchNames)
++        println("\t{},", CppString(name));
++    println("\tnullptr");
++    println("}};\n");
++    println("// address, size: their bytes follow one another in PPCGamePatchBytes.");
++    println("extern \"C\" const uint32_t PPCGamePatchRuns[] = {{");
++    for (const auto& [begin, end] : runs)
++        println("\t0x{:X}, 0x{:X},", image.base + begin, end - begin);
++    println("\t0, 0");
++    println("}};\n");
++    println("extern \"C\" const uint8_t PPCGamePatchBytes[] = {{");
++    size_t column = 0;
++    for (const auto& [begin, end] : runs)
++    {
++        for (size_t i = begin; i < end; i++)
++        {
++            print("{}0x{:02X},", column == 0 ? "\t" : " ", image.data[i]);
++            if (++column == 24)
++                println(""), column = 0;
++        }
++    }
++    println("{}0", column == 0 ? "\t" : " ");
++    println("}};");
++    SaveCurrentOutData("ppc_game_patches.cpp");
++}
++
+ void Recompiler::Analyse()
+ {
+     for (size_t i = 14; i < 128; i++)
+@@ -251,6 +845,12 @@ void Recompiler::Analyse()
+         }
+     }
+ 
++    if (!AnalyseGamePatches())
++    {
++        fmt::println("ERROR: the code of the game patches above cannot be recompiled; turn off the patch it belongs to (is_enabled = false)");
++        std::exit(EXIT_FAILURE);
++    }
++
+     std::sort(functions.begin(), functions.end(), [](auto& lhs, auto& rhs) { return lhs.base < rhs.base; });
+ }
+ 
+@@ -406,7 +1006,7 @@ bool Recompiler::Recompile(
+ 
+     auto printConditionalBranch = [&](bool not_, const std::string_view& cond)
+         {
+-            if (insn.operands[1] < fn.base || insn.operands[1] >= fn.base + fn.size)
++            if (!InFunction(fn, insn.operands[1]))
+             {
+                 println("\tif ({}{}.{}) {{", not_ ? "!" : "", cr(insn.operands[0]), cond);
+                 print("\t");
+@@ -595,7 +1195,7 @@ bool Recompiler::Recompile(
+         break;
+ 
+     case PPC_INST_B:
+-        if (insn.operands[0] < fn.base || insn.operands[0] >= fn.base + fn.size)
++        if (!InFunction(fn, insn.operands[0]))
+         {
+             printFunctionCall(insn.operands[0]);
+             println("\treturn;");
+@@ -609,13 +1209,13 @@ bool Recompiler::Recompile(
      case PPC_INST_BCTR:
          if (switchTable != config.switchTables.end())
          {
@@ -11,7 +653,14 @@ index fa91527..b73bc81 100644
  
              for (size_t i = 0; i < switchTable->second.labels.size(); i++)
              {
-@@ -628,7 +628,7 @@ bool Recompiler::Recompile(
+                 println("\tcase {}:", i);
+                 auto label = switchTable->second.labels[i];
+-                if (label < fn.base || label >= fn.base + fn.size)
++                if (!InFunction(fn, label))
+                 {
+                     println("\t\t// ERROR: 0x{:X}", label);
+                     fmt::println("ERROR: Switch case at {:X} is trying to jump outside function: {:X}", base, label);
+@@ -628,7 +1228,7 @@ bool Recompiler::Recompile(
              }
  
              println("\tdefault:");
@@ -20,7 +669,7 @@ index fa91527..b73bc81 100644
              println("\t}}");
  
              switchTable = config.switchTables.end();
-@@ -663,9 +663,11 @@ bool Recompiler::Recompile(
+@@ -663,9 +1263,11 @@ bool Recompiler::Recompile(
          break;
  
      case PPC_INST_BDNZF:
@@ -34,7 +683,7 @@ index fa91527..b73bc81 100644
          break;
  
      case PPC_INST_BEQ:
-@@ -712,7 +714,9 @@ bool Recompiler::Recompile(
+@@ -712,7 +1314,9 @@ bool Recompiler::Recompile(
          break;
  
      case PPC_INST_BLRL:
@@ -45,7 +694,7 @@ index fa91527..b73bc81 100644
          break;
  
      case PPC_INST_BLT:
-@@ -827,23 +831,23 @@ bool Recompiler::Recompile(
+@@ -827,23 +1431,23 @@ bool Recompiler::Recompile(
          break;
  
      case PPC_INST_DIVD:
@@ -73,7 +722,7 @@ index fa91527..b73bc81 100644
          if (strchr(insn.opcode->name, '.'))
              println("\t{}.compare<int32_t>({}.s32, 0, {});", cr(0), r(insn.operands[0]), xer());
          break;
-@@ -1740,6 +1744,197 @@ bool Recompiler::Recompile(
+@@ -1740,6 +2344,197 @@ bool Recompiler::Recompile(
          println("\tsimde_mm_store_ps({}.f32, simde_mm_add_ps(simde_mm_load_ps({}.f32), simde_mm_load_ps({}.f32)));", v(insn.operands[0]), v(insn.operands[1]), v(insn.operands[2]));
          break;
  
@@ -271,7 +920,7 @@ index fa91527..b73bc81 100644
      case PPC_INST_VADDSHS:
          println("\tsimde_mm_store_si128((simde__m128i*){}.s16, simde_mm_adds_epi16(simde_mm_load_si128((simde__m128i*){}.s16), simde_mm_load_si128((simde__m128i*){}.s16)));", v(insn.operands[0]), v(insn.operands[1]), v(insn.operands[2]));
          break;
-@@ -1831,7 +2026,17 @@ bool Recompiler::Recompile(
+@@ -1831,7 +2626,17 @@ bool Recompiler::Recompile(
  
      case PPC_INST_VCMPBFP:
      case PPC_INST_VCMPBFP128:
@@ -290,7 +939,7 @@ index fa91527..b73bc81 100644
          break;
  
      case PPC_INST_VCMPEQFP:
-@@ -1875,10 +2080,6 @@ bool Recompiler::Recompile(
+@@ -1875,10 +2680,6 @@ bool Recompiler::Recompile(
          println("\tsimde_mm_store_si128((simde__m128i*){}.u8, simde_mm_cmpgt_epu8(simde_mm_load_si128((simde__m128i*){}.u8), simde_mm_load_si128((simde__m128i*){}.u8)));", v(insn.operands[0]), v(insn.operands[1]), v(insn.operands[2]));
          break;
  
@@ -301,7 +950,7 @@ index fa91527..b73bc81 100644
      case PPC_INST_VEXPTEFP:
      case PPC_INST_VEXPTEFP128:
          // TODO: vectorize
-@@ -2036,6 +2237,38 @@ bool Recompiler::Recompile(
+@@ -2036,6 +2837,38 @@ bool Recompiler::Recompile(
              }
              break;
  
@@ -340,7 +989,7 @@ index fa91527..b73bc81 100644
          default:
              println("\t__builtin_debugtrap();");
              break;
-@@ -2088,6 +2321,7 @@ bool Recompiler::Recompile(
+@@ -2088,6 +2921,7 @@ bool Recompiler::Recompile(
          break;
  
      case PPC_INST_VSEL:
@@ -348,7 +997,7 @@ index fa91527..b73bc81 100644
          println("\tsimde_mm_store_si128((simde__m128i*){}.u8, simde_mm_or_si128(simde_mm_andnot_si128(simde_mm_load_si128((simde__m128i*){}.u8), simde_mm_load_si128((simde__m128i*){}.u8)), simde_mm_and_si128(simde_mm_load_si128((simde__m128i*){}.u8), simde_mm_load_si128((simde__m128i*){}.u8))));", v(insn.operands[0]), v(insn.operands[3]), v(insn.operands[1]), v(insn.operands[3]), v(insn.operands[2]));
          break;
  
-@@ -2212,6 +2446,40 @@ bool Recompiler::Recompile(
+@@ -2212,6 +3046,40 @@ bool Recompiler::Recompile(
              println("\t{} = {};", v(insn.operands[0]), vTemp());
              break;
  
@@ -389,6 +1038,159 @@ index fa91527..b73bc81 100644
          default:
              println("\t__builtin_debugtrap();");
              break;
+@@ -2284,16 +3152,31 @@ bool Recompiler::Recompile(
+ 
+ bool Recompiler::Recompile(const Function& fn)
+ {
+-    auto base = fn.base;
+-    auto end = base + fn.size;
+-    auto* data = (uint32_t*)image.Find(base);
++    // The function's range, then any code ranges of game patches it branches to (functionChunks).
++    std::vector<std::pair<size_t, size_t>> ranges{ { fn.base, fn.base + fn.size } };
++    if (const auto chunks = functionChunks.find(fn.base); chunks != functionChunks.end())
++        ranges.insert(ranges.end(), chunks->second.begin(), chunks->second.end());
+ 
+     static std::unordered_set<size_t> labels;
+     labels.clear();
+ 
+-    for (size_t addr = base; addr < end; addr += 4)
++    // A range whose last instruction can fall through goes on with a jump to the next address (in another range).
++    std::vector<bool> continues(ranges.size(), false);
++    for (size_t i = 0; i < ranges.size(); i++)
+     {
+-        const uint32_t instruction = ByteSwap(*(uint32_t*)((char*)data + addr - base));
++        const size_t last = ranges[i].second - 4;
++        const uint32_t instruction = ByteSwap(*(const uint32_t*)image.Find(last));
++        if (ranges.size() > 1 && DecodeFlow(uint32_t(last), instruction).fallsThrough && InFunction(fn, ranges[i].second))
++        {
++            continues[i] = true;
++            labels.emplace(ranges[i].second);
++        }
++    }
++
++    for (const auto& [rangeBegin, rangeEnd] : ranges)
++    for (size_t addr = rangeBegin; addr < rangeEnd; addr += 4)
++    {
++        const uint32_t instruction = ByteSwap(*(const uint32_t*)image.Find(addr));
+         if (!PPC_BL(instruction))
+         {
+             const size_t op = PPC_OP(instruction);
+@@ -2399,6 +3282,11 @@ bool Recompiler::Recompile(const Function& fn)
+     std::swap(out, tempString);
+ 
+     ppc_insn insn;
++    for (size_t range = 0; range < ranges.size(); range++)
++    {
++    size_t base = ranges[range].first;
++    const size_t end = ranges[range].second;
++    auto* data = (uint32_t*)image.Find(base);
+     while (base < end)
+     {
+         if (labels.find(base) != labels.end())
+@@ -2437,6 +3325,9 @@ bool Recompiler::Recompile(const Function& fn)
+         base += 4;
+         ++data;
+     }
++    if (continues[range])
++        println("\tgoto loc_{:X};", end);
++    }
+ 
+ #if 0
+     if (insn.opcode == nullptr || (insn.opcode->id != PPC_INST_B && insn.opcode->id != PPC_INST_BCTR && insn.opcode->id != PPC_INST_BLR))
+@@ -2548,6 +3439,9 @@ void Recompiler::Recompile(const std::filesystem::path& headerFilePath)
+             }
+         }
+ 
++        // Code of game patches outside the code sections (in the padding after them) needs the table too.
++        codeMax = (std::max)(codeMax, gamePatchCodeEnd);
++
+         println("#define PPC_CODE_BASE 0x{:X}ull", codeMin);
+         println("#define PPC_CODE_SIZE 0x{:X}ull", codeMax - codeMin);
+ 
+@@ -2617,6 +3511,7 @@ void Recompiler::Recompile(const std::filesystem::path& headerFilePath)
+     }
+ 
+     SaveCurrentOutData();
++    SaveGamePatches();
+ }
+ 
+ void Recompiler::SaveCurrentOutData(const std::string_view& name)
+diff --git a/XenonRecomp/recompiler.h b/XenonRecomp/recompiler.h
+index 8242db5..0ad21c7 100644
+--- a/XenonRecomp/recompiler.h
++++ b/XenonRecomp/recompiler.h
+@@ -66,5 +66,21 @@ struct Recompiler
+ 
+     void Recompile(const std::filesystem::path& headerFilePath);
+ 
++    // Game patches: Xenia patch files (config game_patches_directory_path) applied to the image before it is
++    // analysed, so the patched code is what gets recompiled. A patch's new code becomes functions of its own
++    // when called, and extra code ranges ("chunks") of the function it is branched to from (with its way back).
++    bool gamePatchesConfigured = false;
++    std::vector<std::string> gamePatchNames;              // "<file>: <patch name>", in the order applied
++    std::unordered_set<uint32_t> gamePatchedWords;        // every patched (aligned) instruction word
++    std::vector<uint8_t> unpatchedImage;                  // the image as loaded, for the list of patched bytes
++    uint64_t gamePatchFingerprint = 0;                    // of the patch files read (names and contents)
++    size_t gamePatchCodeEnd = 0;                          // end of the highest code found in patches
++    std::unordered_map<size_t, std::vector<std::pair<size_t, size_t>>> functionChunks; // by function base
++
++    bool ApplyGamePatches();
++    bool AnalyseGamePatches();
++    bool InFunction(const Function& fn, size_t address) const;
++    void SaveGamePatches();
++
+     void SaveCurrentOutData(const std::string_view& name = std::string_view());
+ };
+diff --git a/XenonRecomp/recompiler_config.cpp b/XenonRecomp/recompiler_config.cpp
+index 81330a4..a50f9a7 100644
+--- a/XenonRecomp/recompiler_config.cpp
++++ b/XenonRecomp/recompiler_config.cpp
+@@ -17,6 +17,7 @@ void RecompilerConfig::Load(const std::string_view& configFilePath)
+         patchedFilePath = main["patched_file_path"].value_or<std::string>("");
+         outDirectoryPath = main["out_directory_path"].value_or<std::string>("");
+         switchTableFilePath = main["switch_table_file_path"].value_or<std::string>("");
++        gamePatchesDirectoryPath = main["game_patches_directory_path"].value_or<std::string>("");
+ 
+         skipLr = main["skip_lr"].value_or(false);
+         skipMsr = main["skip_msr"].value_or(false);
+diff --git a/XenonRecomp/recompiler_config.h b/XenonRecomp/recompiler_config.h
+index 534e503..f578cf9 100644
+--- a/XenonRecomp/recompiler_config.h
++++ b/XenonRecomp/recompiler_config.h
+@@ -30,6 +30,7 @@ struct RecompilerConfig
+     std::string patchedFilePath;
+     std::string outDirectoryPath;
+     std::string switchTableFilePath;
++    std::string gamePatchesDirectoryPath; // Xenia game patch files (<title id>*.patch.toml) to recompile in
+     std::unordered_map<uint32_t, RecompilerSwitchTable> switchTables;
+     bool skipLr = false;
+     bool ctrAsLocalVariable = false;
+diff --git a/XenonUtils/image.h b/XenonUtils/image.h
+index be61119..260c632 100644
+--- a/XenonUtils/image.h
++++ b/XenonUtils/image.h
+@@ -2,6 +2,7 @@
+ #include <memory>
+ #include <string>
+ #include <set>
++#include <vector>
+ #include <section.h>
+ #include "symbol_table.h"
+ 
+@@ -15,6 +16,13 @@ struct Image
+     std::set<Section, SectionComparer> sections{};
+     SymbolTable symbols{};
+ 
++    // XEX only: the title ID (execution info header), the import thunks the loader rewrote, and the range of
++    // the code pages (for Xenia's module hash, which game patch files name).
++    uint32_t title_id{};
++    std::vector<uint32_t> import_thunks{};
++    uint32_t code_pages_begin{};
++    uint32_t code_pages_end{};
++
+     /**
+      * \brief Map data to image by RVA
+      * \param name Name of section
 diff --git a/XenonUtils/ppc_context.h b/XenonUtils/ppc_context.h
 index 31a86cd..0ad216a 100644
 --- a/XenonUtils/ppc_context.h
@@ -474,3 +1276,49 @@ index 31a86cd..0ad216a 100644
  inline simde__m128i simde_mm_vsr(simde__m128i a, simde__m128i b)
  {
      b = simde_mm_srli_epi64(simde_mm_slli_epi64(b, 61), 61);
+diff --git a/XenonUtils/xex.cpp b/XenonUtils/xex.cpp
+index 4e79042..902a505 100644
+--- a/XenonUtils/xex.cpp
++++ b/XenonUtils/xex.cpp
+@@ -276,6 +276,33 @@ Image Xex2LoadImage(const uint8_t* data, size_t dataSize)
+         image.entry_point = *reinterpret_cast<const be<uint32_t>*>(xex2EntryPointPtr);
+     }
+ 
++    // The title ID (execution info: media ID, version, base version, title ID, ...).
++    if (const void* executionInfo = getOptHeaderPtr(data, XEX_HEADER_EXECUTION_INFO))
++        image.title_id = reinterpret_cast<const be<uint32_t>*>(executionInfo)[3];
++
++    // The code pages as Xenia hashes them (UserModule::CalculateHash): from the first to the last page
++    // descriptor of code, a descriptor's index counted in pages of the heap the module loads into.
++    {
++        const auto* descriptors = reinterpret_cast<const Xex2PageDescriptor*>(security + 1);
++        const uint32_t count = security->pageDescriptorCount;
++        const uint32_t pageSize = (image.base >= 0x80000000 && image.base < 0x90000000) ? 0x10000 : 0x1000;
++        uint32_t first = UINT32_MAX, last = UINT32_MAX;
++        for (uint32_t i = 0; i < count; i++)
++        {
++            const uint32_t info = ByteSwap(descriptors[i].beValue) & 0xF;
++            if (info != XEX_SECTION_CODE)
++                continue;
++            if (first == UINT32_MAX)
++                first = i;
++            last = i;
++        }
++        if (first != UINT32_MAX)
++        {
++            image.code_pages_begin = uint32_t(image.base) + first * pageSize;
++            image.code_pages_end = uint32_t(image.base) + (last + 1) * pageSize;
++        }
++    }
++
+     const auto numSections = ntHeaders->FileHeader.NumberOfSections;
+     const auto* sections = reinterpret_cast<const IMAGE_SECTION_HEADER*>(ntHeaders + 1);
+ 
+@@ -340,6 +367,7 @@ Image Xex2LoadImage(const uint8_t* data, size_t dataSize)
+                     }
+ 
+                     memcpy(originalThunk, thunk, sizeof(thunk));
++                    image.import_thunks.push_back(descriptors[im].firstThunk);
+                 }
+             }
+             library = (Xex2ImportLibrary*)((char*)(library + 1) + library->numberOfImports * sizeof(Xex2ImportDescriptor));

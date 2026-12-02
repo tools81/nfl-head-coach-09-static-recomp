@@ -18,5 +18,8 @@ tools/roster_import/ROSTER-*
 tools/roster_import/data/
 /textures/
 
+# Xenia game patch files the user adds (third-party work; recompiled in, see README)
+patches/*.patch.toml
+
 # Personal Claude Code settings
 .claude/settings.local.json

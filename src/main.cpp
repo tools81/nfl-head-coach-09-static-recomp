@@ -18,6 +18,7 @@
 
 #include "memory.h"
 #include "common/edition.h"
+#include "common/game_patches.h"
 #include "common/settings.h"
 #include "common/updates.h"
 #include "debug/stack_dump.h"
@@ -189,6 +190,44 @@ namespace
         return true;
     }
 
+    // Game patch files (patches\*.patch.toml) added, removed or edited since the game was built: their changes
+    // take effect only when it is recompiled. Ask, and on "Yes" start the installer to rebuild the installed
+    // version and return true (the game then exits). Asked at each start until the game is rebuilt.
+    bool OfferGamePatchRebuild()
+    {
+        const std::filesystem::path folder = std::filesystem::current_path();
+        if (!hc09::GamePatchFilesChanged(folder))
+            return false;
+        std::fprintf(stderr, "[patches] the patch files in patches\\ have changed since the game was built; not in effect until it is rebuilt\n");
+        if (hc09::RunningUnderWine())
+        {
+            MessageBoxA(nullptr,
+                "The game patch files in the patches folder have changed since the game was built, so the game runs "
+                "without those changes for now.\n\n"
+                "To rebuild it with them, switch to Desktop Mode and run \"Update NFL Head Coach 09\" from the "
+                "application menu (answer yes to \"Rebuild it anyway?\").",
+                hc09::edition::kTitle, MB_OK | MB_ICONINFORMATION);
+            return false;
+        }
+        if (MessageBoxA(nullptr,
+                "The game patch files in the patches folder have changed since the game was built (a file was added, "
+                "removed or edited), so the game runs without those changes for now.\n\n"
+                "Rebuild the game with them now? Setup recompiles and rebuilds it, which takes a few minutes, and can "
+                "start it again when it is done.",
+                hc09::edition::kTitle, MB_YESNO | MB_ICONQUESTION) != IDYES)
+            return false;
+        const std::wstring updater = folder.wstring() + L"\\build\\installer\\HC09Setup.exe";
+        const std::wstring arguments = L"--rebuild \"" + folder.wstring() + L"\"";
+        if (reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, L"open", updater.c_str(), arguments.c_str(), folder.c_str(), SW_SHOWNORMAL)) <= 32)
+        {
+            MessageBoxA(nullptr, "Setup (build\\installer\\HC09Setup.exe) could not be started. Run HC09Setup.exe on this "
+                "installation to rebuild it, or from the source: step 4 of the README's pipeline, then tools\\build.bat.",
+                hc09::edition::kTitle, MB_OK | MB_ICONWARNING);
+            return false;
+        }
+        return true;
+    }
+
     // Startup failures: printed, and shown in a message box (a double-clicked console window
     // closes before the message can be read).
     int StartupFailure(const char* message)
@@ -209,6 +248,8 @@ int main(int argc, char** argv)
     hc09::vk::Configure();  // the Vulkan renderer's switches, when hc09.ini or HC09_RENDERER selects it
     if (settings.autoUpdate && OfferUpdate())
         return EXIT_SUCCESS;
+    if (OfferGamePatchRebuild())
+        return EXIT_SUCCESS;
     const char* imagePath = argc > 1 ? argv[1] : "build/default.pe";
     const char* xexPath = argc > 2 ? argv[2] : "build/extracted/default.xex";
     // The disc image: the command line, else the installer's setting, else the developer layout.
@@ -227,6 +268,7 @@ int main(int argc, char** argv)
             "after installing with HC09Setup.exe (or extracting the game with tools/xexdecrypt.py).", imagePath, hc09::edition::kName);
         return StartupFailure(message);
     }
+    hc09::ApplyGamePatches();
     if (!hc09::LoadXexHeader(xexPath))
     {
         std::snprintf(message, sizeof(message), "Failed to load the XEX header from %s.", xexPath);

@@ -328,7 +328,7 @@ namespace hc09::setup
             { L"Building HC09.exe (this takes a few minutes)", &Pipeline::BuildGame },
             { L"Finishing", &Pipeline::Finish },
         };
-        Log(std::wstring(options_.update ? L"Updating " : L"Installing to ") + options_.root.wstring());
+        Log(std::wstring(options_.rebuild ? L"Rebuilding " : options_.update ? L"Updating " : L"Installing to ") + options_.root.wstring());
         for (int i = 0; i < kSteps; i++)
         {
             if (cancelled_)
@@ -350,6 +350,13 @@ namespace hc09::setup
     {
         const std::filesystem::path& root = options_.root;
         const std::wstring repository = L"https://github.com/" + Widen(kRepository) + L".git";
+        if (options_.rebuild)
+        {
+            if (!IsProjectFolder(root))
+                return Fail(root.wstring() + L" does not contain an HC09 installation.");
+            Log(L"Keeping the installed version; recompiling it with the game patch files in patches\\");
+            return true;
+        }
         // Updating: requested (--update), or setup run again on an installation it made earlier.
         if (options_.update || IsReleaseInstall(root))
         {
