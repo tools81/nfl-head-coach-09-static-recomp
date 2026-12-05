@@ -1,6 +1,7 @@
 #include "tdb.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <cstring>
 #include <fstream>
 
@@ -293,9 +294,25 @@ namespace hc09::editor
         }
         data.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
         static const uint8_t kMagic[] = { 'D', 'B', 0, 8 };
-        const auto found = std::search(data.begin(), data.end(), std::begin(kMagic), std::end(kMagic));
-        if (data.size() < 28 || std::memcmp(data.data(), "MC02", 4) != 0 || found == data.end() ||
-            !db.Open(&data, size_t(found - data.begin())))
+        auto isDatabase = [&](size_t at) { return at + 4 <= data.size() && std::memcmp(&data[at], kMagic, 4) == 0; };
+        // A roster's section 2 is its database. A career's starts with a block of the career's own state (its
+        // calendar of events, scouting and the like; u32 size, then the block), and the database follows it.
+        size_t at = SIZE_MAX;
+        if (data.size() >= 28)
+        {
+            const size_t section2 = 28 + size_t(Be32(&data[8]));
+            if (isDatabase(section2))
+                at = section2;
+            else if (section2 + 4 <= data.size() && isDatabase(section2 + 4 + Be32(&data[section2])))
+                at = section2 + 4 + Be32(&data[section2]);
+        }
+        if (at == SIZE_MAX)
+        {
+            const auto found = std::search(data.begin(), data.end(), std::begin(kMagic), std::end(kMagic));
+            if (found != data.end())
+                at = size_t(found - data.begin());
+        }
+        if (data.size() < 28 || std::memcmp(data.data(), "MC02", 4) != 0 || at == SIZE_MAX || !db.Open(&data, at))
         {
             error = path.filename().wstring() + L" is not a Head Coach 09 save.";
             return false;
