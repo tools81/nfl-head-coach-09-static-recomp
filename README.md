@@ -433,7 +433,9 @@ to see his portrait and everything the roster holds about him. Double-click a va
   coaches, so one must be taken before another can be given.
 
 Saving keeps the roster as it was in `<name>.bak` the first time. Careers already in progress are not changed:
-a career copies the roster when it starts.
+a career copies the roster when it starts. Names of playbooks, colleges and heads, draft picks and special
+skills are read from your disc image (`IsoPath` in `hc09.ini`), as are the game's own portraits and heads;
+without it the editor shows numbers and only the pictures that replace portraits.
 
 **Careers in progress:** **File > Open** also opens a career save (`CAREER-<name>\CAREER-<name>` in
 `build\userdata-hc27\content\00000001`, or `build\userdata\...` for HC09), and the same editing works on the
@@ -452,9 +454,7 @@ In a career:
 
 A career save is an MC02 container like a roster, whose section 2 holds a block of the career's own state (its
 calendar of events, scouting and the like; a 32-bit size, then the block) before the database, which has some
-200 tables: the roster's, with more fields, and the career's (schedule, history, stats, finances). Names of playbooks, colleges and heads, draft picks and special
-skills are read from your disc image (`IsoPath` in `hc09.ini`), as are the game's own portraits and heads;
-without it the editor shows numbers and only the pictures that replace portraits.
+200 tables: the roster's, with more fields, and the career's (schedule, history, stats, finances).
 
 ## Fixes to the original game
 
