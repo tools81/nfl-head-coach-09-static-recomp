@@ -41,6 +41,10 @@ namespace hc09::editor
         std::vector<TeamEntry> teams;  // the 32 teams by name, then the free agents
         bool dirty = false;
         bool hc27 = false;  // an HC27 roster (hc27\ROSTER or a save of HC27's): which folders its pictures go to
+        // A career save (CAREER-<name>): the same tables as a roster, and more. The user's team (DEID) keeps the
+        // depth chart its coach set: a player who leaves it is taken out and the players below him move up.
+        bool career = false;
+        int userTeam = 0;
 
         std::string TeamName(int id) const;
         std::vector<uint32_t> Players(int teamId) const;  // by position, best first
@@ -52,9 +56,19 @@ namespace hc09::editor
         // lowest salary; a released player loses his contract; a player moved between teams keeps his (a
         // trade). A jersey number a new teammate wears is changed to a free one. Both teams' depth charts
         // are rebuilt by overall rating and every team's ratings are worked out again.
+        // In a career, an injured player's injury (INJY, IRST) moves with him and the team salaries are worked
+        // out again; the user's team's depth chart is mended rather than rebuilt (above).
         void MovePlayer(uint32_t record, int teamId);
         void RebuildDepthChart(int teamId);
+        // Takes the player out of the team's depth chart: below him each position's players move up a place and
+        // the best player not yet listed there takes the last. False (and nothing changed) when a position would
+        // be left with nobody to fill it.
+        bool RemoveFromDepthChart(int teamId, int64_t pgid);
         void RateTeams();
+        // A career's TEAM.TMSA: the sum of the 53 largest cap hits (PCSA) of the team's players, as the game
+        // keeps it. Done before a career is saved, so contract changes count.
+        void UpdateTeamSalaries();
+        size_t PlayerCount(int teamId) const;
 
         // The id his picture is stored under, after making it his alone: an id nobody else has, taken from
         // those the game's portrait library holds (`library`; empty when the disc image is not known) or
@@ -63,5 +77,9 @@ namespace hc09::editor
         int Portrait(bool coach, uint32_t record) const;
         // textures\swappables\<library> of the game this roster belongs to.
         std::filesystem::path PortraitFolder(bool coach, const std::filesystem::path& root) const;
+
+    private:
+        // The team's players who can fill a depth chart position (DCHT.PPOS), best first.
+        std::vector<uint32_t> Ranked(int teamId, int position) const;
     };
 }

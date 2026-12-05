@@ -433,7 +433,26 @@ to see his portrait and everything the roster holds about him. Double-click a va
   coaches, so one must be taken before another can be given.
 
 Saving keeps the roster as it was in `<name>.bak` the first time. Careers already in progress are not changed:
-a career copies the roster when it starts. Names of playbooks, colleges and heads, draft picks and special
+a career copies the roster when it starts.
+
+**Careers in progress:** **File > Open** also opens a career save (`CAREER-<name>\CAREER-<name>` in
+`build\userdata-hc27\content\00000001`, or `build\userdata\...` for HC09), and the same editing works on the
+career's players and coaches as they are now: ratings, contracts, appearance, pictures and moves. Leave the
+career in the game (or quit) before saving in the editor, since the game writes the whole career when it saves.
+In a career:
+
+- The team you coach keeps its depth chart. A player who leaves it is taken off, the players below him move up,
+  and the best player not yet listed fills the last place; a newcomer is left for you to place in the game. The
+  other teams' depth charts are rebuilt by overall rating, as before.
+- Each team's salary (the sum of its 53 largest cap numbers, which the game keeps with the team) is worked out
+  again when the career is saved, so changed contracts count against the cap. An injured player's injury goes with
+  him to his new team.
+- A release here is not one in the game: the player's contract goes with him and no dead money is charged.
+- The draft picks and special skills are those new careers start with, so they are not offered for a career.
+
+A career save is an MC02 container like a roster, whose section 2 holds a block of the career's own state (its
+calendar of events, scouting and the like; a 32-bit size, then the block) before the database, which has some
+200 tables: the roster's, with more fields, and the career's (schedule, history, stats, finances). Names of playbooks, colleges and heads, draft picks and special
 skills are read from your disc image (`IsoPath` in `hc09.ini`), as are the game's own portraits and heads;
 without it the editor shows numbers and only the pictures that replace portraits.
 
