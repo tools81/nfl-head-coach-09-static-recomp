@@ -89,7 +89,12 @@ namespace
     {
         std::wstring title = L"HC09 Roster Editor";
         if (g.loaded)
-            title += L" - " + g.roster.path.wstring() + (g.roster.dirty || g.skillsDirty ? L" *" : L"");
+        {
+            title += L" - " + g.roster.path.wstring();
+            if (g.roster.career)
+                title += L" (career with the " + Wide(g.roster.TeamName(g.roster.userTeam)) + L")";
+            title += g.roster.dirty || g.skillsDirty ? L" *" : L"";
+        }
         SetWindowTextW(g.window, title.c_str());
     }
 
@@ -335,7 +340,7 @@ namespace
                         break;
                     }
         }
-        if (g.roster.hc27 && !g.game.statics.empty() && g.game.CanPatchDisc())
+        if (g.roster.hc27 && !g.roster.career && !g.game.statics.empty() && g.game.CanPatchDisc())
         {
             const int64_t person = t->Get(r, "PNid"), job = t->Get(r, "COPS");
             for (const SpecialSkill& skill : g.game.specialSkills)
@@ -807,6 +812,8 @@ namespace
         UpdateTitle();
         if (!g.roster.save.ChecksumsValid())
             Status(L"This roster's checksums were wrong (the game would ignore it); saving it here repairs them.");
+        else if (g.roster.career)
+            Status(L"A career save: leave the career in the game before saving here, or the game will write over the changes.");
     }
 
     void OpenDialog()
@@ -820,11 +827,11 @@ namespace
         const std::wstring folder = start.wstring();
         OPENFILENAMEW dialog{ sizeof(dialog) };
         dialog.hwndOwner = g.window;
-        dialog.lpstrFilter = L"Roster saves (ROSTER-*)\0ROSTER*\0All files\0*.*\0";
+        dialog.lpstrFilter = L"Roster and career saves (ROSTER-*, CAREER-*)\0ROSTER*;CAREER*\0All files\0*.*\0";
         dialog.lpstrFile = file;
         dialog.nMaxFile = DWORD(std::size(file));
         dialog.lpstrInitialDir = folder.c_str();
-        dialog.lpstrTitle = L"Open a roster (each is in its own ROSTER-<name> folder)";
+        dialog.lpstrTitle = L"Open a roster or career (each is in its own ROSTER-<name> or CAREER-<name> folder)";
         dialog.Flags = OFN_FILEMUSTEXIST | OFN_HIDEREADONLY;
         if (GetOpenFileNameW(&dialog))
             OpenRoster(file);
@@ -912,7 +919,16 @@ namespace
         g.roster.MovePlayer(r, teamId);
         FillPeople();
         UpdateTitle();
-        Status(who + L" is now with the " + Wide(g.roster.TeamName(teamId)) + L". Depth charts and team ratings were rebuilt.");
+        if (!g.roster.career)
+        {
+            Status(who + L" is now with the " + Wide(g.roster.TeamName(teamId)) + L". Depth charts and team ratings were rebuilt.");
+            return;
+        }
+        std::wstring text = who + L" is now with the " + Wide(g.roster.TeamName(teamId));
+        if (teamId != kFreeAgents)
+            text += L" (" + std::to_wstring(g.roster.PlayerCount(teamId)) + L" players)";
+        text += teamId == g.roster.userTeam ? L". Place him on your depth chart in the game." : L". Depth charts and team salaries were updated.";
+        Status(text);
     }
 
     void MoveDialog()
@@ -1183,6 +1199,13 @@ namespace
 
     void PicksDialog()
     {
+        if (g.roster.career)
+        {
+            MessageBoxW(g.window, L"Draft picks here are the ones new HC27 careers start with: open HC27's default roster to change them. "
+                                  L"A career in progress keeps its own.",
+                L"Draft picks", MB_ICONINFORMATION);
+            return;
+        }
         if (g.game.templates.empty() || !g.game.CanPatchDisc())
         {
             MessageBoxW(g.window, L"Draft picks can be changed for HC27 only, and need the game's disc image (IsoPath in hc09.ini): "
@@ -1451,8 +1474,9 @@ namespace
             std::fclose(log);
             return 1;
         }
-        std::fprintf(log, "roster: %u players, %u coaches, %zu teams, checksums %s, hc27 %d\n", roster.play->count, roster.coch->count,
-            roster.teams.size(), roster.save.ChecksumsValid() ? "valid" : "INVALID", int(roster.hc27));
+        std::fprintf(log, "roster: %u players, %u coaches, %zu teams, checksums %s, hc27 %d, career %d (team %d)\n", roster.play->count,
+            roster.coch->count, roster.teams.size(), roster.save.ChecksumsValid() ? "valid" : "INVALID", int(roster.hc27), int(roster.career),
+            roster.userTeam);
         GameData game;
         const bool disc = game.Load(g.root, error);
         std::fprintf(log, "disc: %d (%ls) playbooks %zu/%zu colleges %zu heads %zu presets %zu skills %zu templates %zu statics %zu portraits %zu/%zu\n",
@@ -1473,6 +1497,33 @@ namespace
             roster.MovePlayer(bears.back(), kFreeAgents);
             roster.play->SetText(r, "PFNA", "Edited");
             std::fprintf(log, "portrait of his own: %d\n", roster.OwnPortrait(false, r, game.playerPortraits));
+        }
+        // A career: the user's team's starting quarterback traded away, its depth chart mended, not rebuilt.
+        if (roster.career && roster.userTeam >= 1 && roster.userTeam <= 32)
+        {
+            auto chart = [&] {
+                std::vector<int64_t> v;
+                for (uint32_t i = 0; i < roster.dcht->count; i++)
+                    if (roster.dcht->Get(i, "TGID") == roster.userTeam)
+                        v.push_back(roster.dcht->Get(i, "PGID"));
+                return v;
+            };
+            const std::vector<int64_t> before = chart();
+            const std::vector<uint32_t> players = roster.Players(roster.userTeam);
+            if (!players.empty())
+            {
+                const uint32_t r = players[0];
+                const int64_t pgid = roster.play->Get(r, "PGID");
+                const int to = roster.userTeam == 1 ? 2 : 1;
+                roster.MovePlayer(r, to);
+                const std::vector<int64_t> after = chart();
+                size_t changed = 0;
+                for (size_t k = 0; k < before.size() && k < after.size(); k++)
+                    changed += before[k] != after[k];
+                std::fprintf(log, "career: %s left team %d for %d: %zu of %zu chart rows changed, still listed %d, %zu players left\n",
+                    roster.PlayerName(r).c_str(), roster.userTeam, to, changed, after.size(),
+                    int(std::find(after.begin(), after.end(), pgid) != after.end()), roster.PlayerCount(roster.userTeam));
+            }
         }
         const std::filesystem::path picture = roster.PortraitFolder(false, g.root) / L"1018.png";
         std::filesystem::path imported = out;

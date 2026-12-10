@@ -6,7 +6,8 @@
 // (reversed four-character name, offset from the directory's end) pairs and a crc; then the tables. A table
 // is a 36-byte header, 16-byte field definitions (type, bit offset, reversed name, bit count) and fixed-length
 // bit-packed records, most significant bit first, ending with a CRC-32 of everything after its header.
-// A roster or career save is an "MC02" container around one database.
+// A roster or career save is an "MC02" container around one database. In a career save the database comes
+// after a block of the career's own state (SaveFile::Load).
 
 #include <cstdint>
 #include <filesystem>

@@ -33,11 +33,15 @@ namespace hc09::editor
         team = save.db.Find("TEAM");
         dcht = save.db.Find("DCHT");
         cskl = save.db.Find("CSKL");
-        if (!play || !coch || !team || !dcht || save.db.Find("SEAI"))
+        if (!play || !coch || !team || !dcht)
         {
-            error = file.filename().wstring() + L" is not a roster save (careers cannot be edited).";
+            error = file.filename().wstring() + L" is not a roster or career save.";
             return false;
         }
+        career = save.db.Find("SEAI") != nullptr;
+        userTeam = 0;
+        if (Table* deid = save.db.Find("DEID"); career && deid && deid->count > 0)
+            userTeam = int(deid->Get(0, "TGID"));
         path = file;
         dirty = false;
         std::wstring lower = file.wstring();
@@ -57,6 +61,8 @@ namespace hc09::editor
 
     bool Roster::Save(std::wstring& error)
     {
+        if (career)
+            UpdateTeamSalaries();
         std::filesystem::path backup = path;
         backup += L".bak";
         std::error_code ec;
@@ -153,10 +159,141 @@ namespace hc09::editor
                     }
             }
         }
-        RebuildDepthChart(from);
-        RebuildDepthChart(teamId);
+        if (career)
+        {
+            const int64_t pgid = play->Get(record, "PGID");
+            // An injury, or a place on injured reserve, goes with him.
+            for (const char* name : { "INJY", "IRST" })
+                if (Table* t = save.db.Find(name))
+                    for (uint32_t i = 0; i < t->count; i++)
+                        if (t->Get(i, "PGID") == pgid)
+                            t->Set(i, "TGID", teamId);
+            // The user's team keeps its coach's depth chart (the newcomer is left for him to place); the others
+            // are rebuilt, as the computer's teams would order them.
+            if (from != userTeam || !RemoveFromDepthChart(from, pgid))
+                RebuildDepthChart(from);
+            if (teamId != userTeam)
+                RebuildDepthChart(teamId);
+            UpdateTeamSalaries();
+        }
+        else
+        {
+            RebuildDepthChart(from);
+            RebuildDepthChart(teamId);
+        }
         RateTeams();
         dirty = true;
+    }
+
+    size_t Roster::PlayerCount(int teamId) const
+    {
+        size_t n = 0;
+        for (uint32_t i = 0; i < play->count; i++)
+            if (play->Get(i, "TGID") == teamId)
+                n++;
+        return n;
+    }
+
+    void Roster::UpdateTeamSalaries()
+    {
+        if (!team->Has("TMSA"))
+            return;
+        std::map<int64_t, std::vector<int64_t>> hits;
+        for (uint32_t i = 0; i < play->count; i++)
+            hits[play->Get(i, "TGID")].push_back(play->Get(i, "PCSA"));
+        for (uint32_t i = 0; i < team->count; i++)
+        {
+            const int64_t id = team->Get(i, "TGID");
+            if (id < 1 || id > 32)
+                continue;
+            std::vector<int64_t>& list = hits[id];
+            std::sort(list.begin(), list.end(), std::greater<>());
+            int64_t total = 0;
+            for (size_t k = 0; k < list.size() && k < 53; k++)
+                total += list[k];
+            if (team->Get(i, "TMSA") != total)
+            {
+                team->Set(i, "TMSA", total);
+                dirty = true;
+            }
+        }
+    }
+
+    std::vector<uint32_t> Roster::Ranked(int teamId, int position) const
+    {
+        std::vector<uint32_t> list;
+        auto score = [&](uint32_t i) -> int64_t {
+            switch (position)
+            {
+            case 21:
+            case 22: return play->Get(i, "PKRT") * 2 + play->Get(i, "PSPD");  // returners
+            case 24: return -play->Get(i, "POVR");                             // long snapper: the backup center
+            case 25: return play->Get(i, "PCTH") + play->Get(i, "PPBK");       // third-down back
+            default: return play->Get(i, "POVR");
+            }
+        };
+        for (uint32_t i = 0; i < play->count; i++)
+        {
+            if (play->Get(i, "TGID") != teamId)
+                continue;
+            const int64_t p = play->Get(i, "PPOS");
+            const bool fits = position < 21 ? p == position
+                            : position <= 22 ? (p == 1 || p == 3 || p == 16 || p == 17 || p == 18)
+                            : position == 23 ? p == 19
+                            : position == 24 ? p == 7
+                            : p == 1;
+            if (fits)
+                list.push_back(i);
+        }
+        std::stable_sort(list.begin(), list.end(), [&](uint32_t a, uint32_t b) { return score(a) > score(b); });
+        return list;
+    }
+
+    bool Roster::RemoveFromDepthChart(int teamId, int64_t pgid)
+    {
+        if (teamId < 1 || teamId > 32)
+            return false;
+        // Each position's rows of the team, by depth.
+        std::map<int, std::vector<uint32_t>> rows;
+        for (uint32_t i = 0; i < dcht->count; i++)
+            if (dcht->Get(i, "TGID") == teamId)
+                rows[int(dcht->Get(i, "PPOS"))].push_back(i);
+        struct Change
+        {
+            uint32_t row;
+            int64_t player;
+        };
+        std::vector<Change> changes;
+        for (auto& [position, list] : rows)
+        {
+            std::stable_sort(list.begin(), list.end(), [&](uint32_t a, uint32_t b) { return dcht->Get(a, "ddep") < dcht->Get(b, "ddep"); });
+            std::vector<int64_t> players;
+            for (const uint32_t row : list)
+                players.push_back(dcht->Get(row, "PGID"));
+            const auto gone = std::find(players.begin(), players.end(), pgid);
+            if (gone == players.end())
+                continue;
+            players.erase(gone);
+            int64_t next = -1;
+            for (const uint32_t i : Ranked(teamId, position))
+            {
+                const int64_t id = play->Get(i, "PGID");
+                if (id != pgid && std::find(players.begin(), players.end(), id) == players.end())
+                {
+                    next = id;
+                    break;
+                }
+            }
+            if (next < 0)
+                return false;
+            players.push_back(next);
+            for (size_t k = 0; k < list.size(); k++)
+                changes.push_back({ list[k], players[k] });
+        }
+        for (const Change& c : changes)
+            dcht->Set(c.row, "PGID", c.player);
+        dirty = true;
+        return true;
     }
 
     // The team's players at each position, best first, as deep as the game allows, then the special-teams
